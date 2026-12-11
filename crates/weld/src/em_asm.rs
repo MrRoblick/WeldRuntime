@@ -1,9 +1,94 @@
-use std::sync::atomic::Ordering;
 use wasmtime::{Caller, Linker, Result};
 
 use crate::memory::SharedMem;
 use crate::runtime::StoreState;
 use crate::wasi;
+
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WebClientAbi {
+    Legacy,
+    WebClient750,
+    Unknown,
+}
+
+const WEBGPU_DEVICE_AVAILABLE: i32 = 9_118_661;
+const WEBGPU_DEVICE_LOST: i32 = 9_118_945;
+const TOGGLE_FULLSCREEN: i32 = 9_111_537;
+const RESOLVE_EXIT: i32 = -1;
+const RESOLVE_DELAYED_EXIT: i32 = -2;
+
+impl WebClientAbi {
+    pub(crate) fn detect(wasm: &[u8]) -> Self {
+        let digest = format!("{:x}", Sha256::digest(wasm));
+        match digest.as_str() {
+            "be370a4446dcfce62635f7e6d271526b15e2099507fb7250b2d3360eacd4a61f" => Self::Legacy,
+            "9afa079fbbcef8f08321dcb2de11e04f7a81583026beeaf694fe2199a09b5d2b" => {
+                Self::WebClient750
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    // EM_ASM keys are build-specific offsets. Map them to shared host handlers.
+    fn host_call(self, offset: i32) -> Option<i32> {
+        match self {
+            Self::Legacy => Some(offset),
+            Self::Unknown => None,
+            Self::WebClient750 => Some(match offset {
+                9391480 => 9099518,           // teleport_failed
+                9391649 | 9391941 => 9099404, // native_exit
+                9391706 => 9099832,
+                9391776 => 9098887,
+                9391998 => 9099790,
+                9392040 => 9099595,
+                9392132 => 9099052,
+                9392198 => RESOLVE_DELAYED_EXIT,
+                9392290 => 9099902, // leave
+                9392341 => 9099717, // join_failed
+                9392414 => 9098847,
+                9392454 => 9099118,
+                9392740 => 9099687,
+                9392770 => RESOLVE_EXIT,
+                9404414 => TOGGLE_FULLSCREEN,
+                9404740 | 9405039 => WEBGPU_DEVICE_AVAILABLE,
+                9404812 => 9118718,
+                9405096 => WEBGPU_DEVICE_LOST,
+                9405170 => 9120436,
+                9405206 => 9119660,
+                9405982 => 9119603,
+                9406039 => 9117655,
+                9406240 => 9118217,
+                9406446 => 9117856,
+                9406510 => 9118423,
+                9406748 => 9117579,
+                9406801 => 9117920,
+                9407076 => 9117632,
+                9407099 => 9118195,
+                9407121 => 9115514,
+                9407322 => 9114286,
+                9407737 => 9114701,
+                9408130 => 9116868,
+                9408513 => 9113952,
+                9408785 => 9115715,
+                9408996 => 9112730,
+                9410418 => 9113734,
+                9410636 => 9117293,
+                9410922 => 9115094,
+                9411342 => 9116344,
+                9411866 => 9117251,
+                9411908 => 9114224,
+                9411970 => 9112441,
+                9412259 => 9111979,
+                9413130 | 9413246 => 9111863,
+                9413362 => 9119097,
+                9413459 => 9119019,
+                _ => return None,
+            }),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum EmAsmArg {
@@ -68,13 +153,36 @@ pub fn dispatch_em_asm(
 ) -> Result<f64> {
     let rt = caller.data().runtime.clone();
     let arg_i32 = |idx: usize| args.get(idx).copied().map(EmAsmArg::as_i32).unwrap_or(0);
-
-    match code_ptr {
+    let Some(host_call) = rt.web_client_abi.host_call(code_ptr) else {
+        return Ok(0.0);
+    };
+    match host_call {
+        WEBGPU_DEVICE_AVAILABLE => Ok(f64::from(u8::from(
+            rt.config.enable_webgpu && !rt.webgpu_backend.device_is_lost(),
+        ))),
+        WEBGPU_DEVICE_LOST => Ok(f64::from(u8::from(rt.webgpu_backend.device_is_lost()))),
+        RESOLVE_EXIT => {
+            let reason = rt.memory.read_cstr(arg_i32(0)).unwrap_or_default();
+            println!("[Roblox] Game exit: {reason}");
+            wasi::proc_exit_impl(&rt, 0)?;
+            Ok(0.0)
+        }
+        RESOLVE_DELAYED_EXIT => {
+            let reason = rt.memory.read_cstr(arg_i32(0)).unwrap_or_default();
+            rt.schedule_exit(
+                reason,
+                std::time::Duration::from_millis(arg_i32(1).max(0) as u64),
+            );
+            Ok(0.0)
+        }
         // navigator.webdriver ? 1 : 0
         9098847 => Ok(0.0),
         // [WASM-TIMING] main() entered
         9098887 => {
-            println!("[WASM-TIMING] main() entered: +{:.1}ms", rt.ms_since_start());
+            println!(
+                "[WASM-TIMING] main() entered: +{:.1}ms",
+                rt.ms_since_start()
+            );
             Ok(0.0)
         }
         // __onExperienceLeft
@@ -104,13 +212,13 @@ pub fn dispatch_em_asm(
         // __resolveGameExit: native_exit
         9099404 | 9099461 => {
             println!("[Roblox] Game exit: native_exit");
-            rt.should_exit.store(true, Ordering::SeqCst);
+            wasi::proc_exit_impl(&rt, 0)?;
             Ok(0.0)
         }
         // teleport_failed
         9099518 => {
             println!("[Roblox] Game exit: teleport_failed ({})", arg_i32(0));
-            rt.should_exit.store(true, Ordering::SeqCst);
+            wasi::proc_exit_impl(&rt, 0)?;
             Ok(0.0)
         }
         // __onDefaultLoadingScreenRemoved
@@ -123,7 +231,7 @@ pub fn dispatch_em_asm(
         // join_failed
         9099717 => {
             println!("[Roblox] Game exit: join_failed ({})", arg_i32(0));
-            rt.should_exit.store(true, Ordering::SeqCst);
+            wasi::proc_exit_impl(&rt, 0)?;
             Ok(0.0)
         }
         // window.__wasmPreInitTime
@@ -136,11 +244,13 @@ pub fn dispatch_em_asm(
         // leave
         9099902 => {
             println!("[Roblox] Game exit: leave");
-            rt.should_exit.store(true, Ordering::SeqCst);
+            wasi::proc_exit_impl(&rt, 0)?;
             Ok(0.0)
         }
-        // TabPrompt / WebView UI / Fullscreen
-        9099953 | 9102932 | 9103046 | 9103637 | 9104828 | 9106623 | 9107053 | 9111537 => {
+        // TabPrompt / WebView UI
+        9099953 | 9102932 | 9103046 | 9103637 | 9104828 | 9106623 | 9107053 => Ok(0.0),
+        TOGGLE_FULLSCREEN => {
+            rt.platform.lock().unwrap().toggle_fullscreen ^= true;
             Ok(0.0)
         }
         // crash exit
@@ -148,7 +258,7 @@ pub fn dispatch_em_asm(
             let err_type = rt.memory.read_cstr(arg_i32(0)).unwrap_or_default();
             let err_msg = rt.memory.read_cstr(arg_i32(1)).unwrap_or_default();
             eprintln!("[Roblox][CrashExit] {err_type}: {err_msg}");
-            rt.should_exit.store(true, Ordering::SeqCst);
+            wasi::proc_exit_impl(&rt, 0)?;
             Ok(0.0)
         }
         // FMOD AudioWorklet / ScriptProcessor
@@ -176,12 +286,8 @@ pub fn dispatch_em_asm(
         9114701 => Ok(rt.audio_backend.worklet_get_sample_rate(arg_i32(0) != 0) as f64),
         // 9115094: AudioWorklet slowpath planar -> interleaved copy (ptr, channels, frames)
         9115094 => {
-            rt.audio_backend.worklet_write_slowpath(
-                &rt.memory,
-                arg_i32(0),
-                arg_i32(1),
-                arg_i32(2),
-            );
+            rt.audio_backend
+                .worklet_write_slowpath(&rt.memory, arg_i32(0), arg_i32(1), arg_i32(2));
             Ok(0.0)
         }
         // 9115514: Temporary AudioContext probe -> sampleRate
@@ -238,7 +344,8 @@ pub fn dispatch_em_asm(
         9117655 => Ok(rt.audio_backend.sample_rate() as f64),
         // 9117856: context.createScriptProcessor(bufferSize, 0, channels) -> args: (channels, bufferSize)
         9117856 => {
-            rt.audio_backend.script_create_processor(arg_i32(0), arg_i32(1));
+            rt.audio_backend
+                .script_create_processor(arg_i32(0), arg_i32(1));
             Ok(0.0)
         }
         // 9117920: Copy interleaved FMOD mix block into _as_output_buffer (srcPtr, dstOffset, frames, channels)
@@ -264,9 +371,8 @@ pub fn dispatch_em_asm(
             rt.audio_backend.script_connect();
             Ok(0.0)
         }
-        // WebGPU preinitialized device check
-        9118661 => Ok(i32::from(rt.config.enable_webgpu) as f64),
-        9118718 | 9118945 => Ok(0.0),
+        // The native WebGPU backend registers its own device-lost callback.
+        9118718 => Ok(0.0),
         // IXP settings save
         9119019 => {
             let len = arg_i32(1).max(0) as usize;
@@ -374,4 +480,30 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_wasm_offsets_map_to_native_render_audio_and_exit() {
+        let abi = WebClientAbi::WebClient750;
+        assert_eq!(abi.host_call(9405039), Some(WEBGPU_DEVICE_AVAILABLE));
+        assert_eq!(abi.host_call(9408785), Some(9115715)); // FMOD shared buffer
+        assert_eq!(abi.host_call(9408996), Some(9112730)); // start output
+        assert_eq!(abi.host_call(9392290), Some(9099902)); // Leave
+        assert_eq!(abi.host_call(9392770), Some(RESOLVE_EXIT)); // Cancel
+        assert_eq!(abi.host_call(9392198), Some(RESOLVE_DELAYED_EXIT));
+        assert_eq!(abi.host_call(9404414), Some(TOGGLE_FULLSCREEN));
+        assert_eq!(
+            WebClientAbi::Legacy.host_call(9111537),
+            Some(TOGGLE_FULLSCREEN)
+        );
+        assert_eq!(abi.host_call(9118661), None);
+        assert_eq!(
+            WebClientAbi::Legacy.host_call(9118661),
+            Some(WEBGPU_DEVICE_AVAILABLE)
+        );
+    }
 }

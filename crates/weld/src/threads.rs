@@ -3,7 +3,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
-use wasmtime::{AsContextMut, Caller, Instance, Linker, Ref, Result, Store, WaitResult, format_err};
+use wasmtime::{
+    AsContextMut, Caller, Instance, Linker, Ref, Result, Store, WaitResult, format_err,
+};
 
 use crate::audio::AudioMixMode;
 use crate::em_asm::{self, EmAsmArg};
@@ -27,12 +29,20 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
             caller.data_mut().is_main_thread = true;
             caller.data_mut().pthread_ptr = pthread_ptr;
 
-            let thread_init = get_export_func(&mut caller, "_emscripten_thread_init")?
-                .typed::<(i32, i32, i32, i32, i32, i32), ()>(&caller)?;
+            let thread_init = get_export_func(&mut caller, "_emscripten_thread_init")?.typed::<(
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+            ), ()>(
+                &caller
+            )?;
             thread_init.call(&mut caller, (pthread_ptr, 1, 1, 1, 262144, 0))?;
 
-            let tls_init = get_export_func(&mut caller, "_emscripten_tls_init")?
-                .typed::<(), i32>(&caller)?;
+            let tls_init =
+                get_export_func(&mut caller, "_emscripten_tls_init")?.typed::<(), i32>(&caller)?;
             let tls_base = tls_init.call(&mut caller, ())?;
             if pthread_ptr != 0 && tls_base != 0 {
                 rt.pthread_tls.lock().unwrap().insert(pthread_ptr, tls_base);
@@ -50,7 +60,13 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
          start_routine: i32,
          arg: i32|
          -> Result<i32> {
-            pthread_create_impl(&caller.data().runtime, pthread_ptr, attr, start_routine, arg)
+            pthread_create_impl(
+                &caller.data().runtime,
+                pthread_ptr,
+                attr,
+                start_routine,
+                arg,
+            )
         },
     )?;
 
@@ -139,20 +155,28 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
             };
 
             loop {
-                pump_main_tasks(&mut caller, inst)?;
+                rt.poll_scheduled_exit();
+                if rt.should_exit.load(Ordering::SeqCst) {
+                    return Err(ExitStatus(rt.exit_code.load(Ordering::SeqCst)).into());
+                }
+                let next_task = pump_main_tasks(&mut caller, inst)?;
 
-                let slice_timeout = match deadline {
-                    Some(dl) => {
-                        let now = Instant::now();
-                        if now >= dl {
-                            return Ok(2);
-                        }
-                        (dl - now).min(Duration::from_millis(2))
-                    }
-                    None => Duration::from_millis(2),
-                };
+                let now = Instant::now();
+                if deadline.is_some_and(|dl| now >= dl) {
+                    return Ok(2);
+                }
+                let slice_timeout = deadline.into_iter().chain(next_task).min().map_or(
+                    Duration::from_millis(2),
+                    |due| {
+                        due.saturating_duration_since(now)
+                            .min(Duration::from_millis(2))
+                    },
+                );
 
-                match rt.memory.atomic_wait32(addr, expected, Some(slice_timeout))? {
+                match rt
+                    .memory
+                    .atomic_wait32(addr, expected, Some(slice_timeout))?
+                {
                     WaitResult::Ok => return Ok(0),
                     WaitResult::Mismatch => return Ok(1),
                     WaitResult::TimedOut => {
@@ -160,9 +184,6 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
                             if Instant::now() >= dl {
                                 return Ok(2);
                             }
-                        }
-                        if rt.should_exit.load(Ordering::SeqCst) {
-                            return Ok(2);
                         }
                     }
                 }
@@ -212,7 +233,11 @@ pub fn pthread_create_impl(
                 Ok(i) => i,
                 Err(e) => {
                     eprintln!("[PThread {pthread_ptr:#x}] instantiate failed: {e:?}");
-                    rt_child.thread_mailboxes.lock().unwrap().remove(&pthread_ptr);
+                    rt_child
+                        .thread_mailboxes
+                        .lock()
+                        .unwrap()
+                        .remove(&pthread_ptr);
                     return;
                 }
             };
@@ -286,8 +311,8 @@ pub fn pthread_create_impl(
                             &rx,
                             Some(exit_val),
                         );
-                    } else if let Ok(exit_fn) = instance
-                        .get_typed_func::<i32, ()>(&mut store, "_emscripten_thread_exit")
+                    } else if let Ok(exit_fn) =
+                        instance.get_typed_func::<i32, ()>(&mut store, "_emscripten_thread_exit")
                     {
                         let _ = exit_fn.call(&mut store, exit_val);
                     }
@@ -314,7 +339,11 @@ pub fn pthread_create_impl(
                     }
                 }
             }
-            rt_child.thread_mailboxes.lock().unwrap().remove(&pthread_ptr);
+            rt_child
+                .thread_mailboxes
+                .lock()
+                .unwrap()
+                .remove(&pthread_ptr);
         });
 
     match spawn_res {
@@ -410,13 +439,8 @@ fn run_worker_event_loop(
                     }
                 }
                 WorkerTask::FetchComplete(done) => {
-                    let _ = network::deliver_completed_fetch(
-                        &mut *store,
-                        instance,
-                        rt,
-                        false,
-                        done,
-                    );
+                    let _ =
+                        network::deliver_completed_fetch(&mut *store, instance, rt, false, done);
                 }
                 WorkerTask::RnaEvent(ev) => {
                     if let Err(err) = rna::dispatch_rna_event(&mut *store, instance, rt, ev) {
@@ -446,25 +470,31 @@ fn run_worker_event_loop(
 pub fn pump_main_tasks(
     mut store: impl AsContextMut<Data = StoreState>,
     inst: Instance,
-) -> Result<()> {
+) -> Result<Option<Instant>> {
     let rt = store.as_context().data().runtime.clone();
-    let tasks: Vec<MainThreadTask> = {
+    let (tasks, next_due) = {
         let mut q = rt.main_queue.lock().unwrap();
-        let mut remaining = VecDeque::new();
         let mut ready = Vec::new();
+        let mut next_due = None::<Instant>;
         let now = Instant::now();
-        while let Some(t) = q.pop_front() {
+        for _ in 0..q.len() {
+            let t = q.pop_front().unwrap();
             match &t {
-                MainThreadTask::AsyncCall { due, .. } if *due > now => remaining.push_back(t),
+                MainThreadTask::AsyncCall { due, .. } if *due > now => {
+                    next_due = Some(next_due.map_or(*due, |next| next.min(*due)));
+                    q.push_back(t);
+                }
                 _ => ready.push(t),
             }
         }
-        *q = remaining;
-        ready
+        (ready, next_due)
     };
 
     let mut checked_mailbox = false;
     for task in tasks {
+        if rt.should_exit.load(Ordering::SeqCst) {
+            break;
+        }
         match task {
             MainThreadTask::CheckMailbox => {
                 if !checked_mailbox {
@@ -532,6 +562,20 @@ pub fn pump_main_tasks(
                     let _ = embind::call_function(&mut store, inst, &rt, "resume_audio", &[]);
                 }
             }
+            MainThreadTask::TextEdit(edit) => {
+                platform::dispatch_text_edit(&mut store, inst, edit)?;
+            }
+            MainThreadTask::FullscreenChanged(fullscreen) => {
+                if embind::has_function(&rt, "notify_fullscreen_change") {
+                    embind::call_function(
+                        &mut store,
+                        inst,
+                        &rt,
+                        "notify_fullscreen_change",
+                        &[embind::EmbindArg::Bool(fullscreen)],
+                    )?;
+                }
+            }
             MainThreadTask::AudioMix(mode) => match mode {
                 AudioMixMode::ScriptProcessor { frames } => {
                     if let Ok(mix_fn) =
@@ -551,7 +595,7 @@ pub fn pump_main_tasks(
             },
         }
     }
-    Ok(())
+    Ok(next_due)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -705,24 +749,160 @@ fn dispatch_proxied_table(
         13 => Ok(0.0),
         14 => Ok(platform::request_pointerlock_impl(&rt, i(0), i(1)) as f64),
         15 => Ok(0.0),
-        16 => Ok(platform::register_listener_impl(&rt, i(0), 12, i(1), i(2) != 0, i(3), platform::resolve_target_thread(caller, i(4))) as f64),
+        16 => Ok(platform::register_listener_impl(
+            &rt,
+            i(0),
+            12,
+            i(1),
+            i(2) != 0,
+            i(3),
+            platform::resolve_target_thread(caller, i(4)),
+        ) as f64),
         17 => Ok(platform::set_canvas_size_impl(&rt, i(0), i(1), i(2)) as f64),
-        18 => Ok(platform::register_listener_impl(&rt, i(0), 13, i(1), i(2) != 0, i(3), platform::resolve_target_thread(caller, i(4))) as f64),
-        19 => Ok(platform::register_listener_impl(&rt, 2, 26, i(0), i(1) != 0, i(2), platform::resolve_target_thread(caller, i(3))) as f64),
-        20 => Ok(platform::register_listener_impl(&rt, 2, 27, i(0), i(1) != 0, i(2), platform::resolve_target_thread(caller, i(3))) as f64),
-        21 => Ok(platform::register_listener_impl(&rt, i(0), 2, i(1), i(2) != 0, i(3), platform::resolve_target_thread(caller, i(4))) as f64),
-        22 => Ok(platform::register_listener_impl(&rt, i(0), 3, i(1), i(2) != 0, i(3), platform::resolve_target_thread(caller, i(4))) as f64),
-        23 => Ok(platform::register_listener_impl(&rt, i(0), 5, i(1), i(2) != 0, i(3), platform::resolve_target_thread(caller, i(4))) as f64),
-        24 => Ok(platform::register_listener_impl(&rt, i(0), 33, i(1), i(2) != 0, i(3), platform::resolve_target_thread(caller, i(4))) as f64),
-        25 => Ok(platform::register_listener_impl(&rt, i(0), 34, i(1), i(2) != 0, i(3), platform::resolve_target_thread(caller, i(4))) as f64),
-        26 => Ok(platform::register_listener_impl(&rt, i(0), 8, i(1), i(2) != 0, i(3), platform::resolve_target_thread(caller, i(4))) as f64),
-        27 => Ok(platform::register_listener_impl(&rt, i(0), 6, i(1), i(2) != 0, i(3), platform::resolve_target_thread(caller, i(4))) as f64),
-        28 => Ok(platform::register_listener_impl(&rt, i(0), 38, i(1), i(2) != 0, i(3), platform::resolve_target_thread(caller, i(4))) as f64),
-        29 => Ok(platform::register_listener_impl(&rt, i(0), 25, i(1), i(2) != 0, i(3), platform::resolve_target_thread(caller, i(4))) as f64),
-        30 => Ok(platform::register_listener_impl(&rt, i(0), 23, i(1), i(2) != 0, i(3), platform::resolve_target_thread(caller, i(4))) as f64),
-        31 => Ok(platform::register_listener_impl(&rt, i(0), 24, i(1), i(2) != 0, i(3), platform::resolve_target_thread(caller, i(4))) as f64),
-        32 => Ok(platform::register_listener_impl(&rt, i(0), 22, i(1), i(2) != 0, i(3), platform::resolve_target_thread(caller, i(4))) as f64),
-        33 => Ok(platform::register_listener_impl(&rt, i(0), 9, i(1), i(2) != 0, i(3), platform::resolve_target_thread(caller, i(4))) as f64),
+        18 => Ok(platform::register_listener_impl(
+            &rt,
+            i(0),
+            13,
+            i(1),
+            i(2) != 0,
+            i(3),
+            platform::resolve_target_thread(caller, i(4)),
+        ) as f64),
+        19 => Ok(platform::register_listener_impl(
+            &rt,
+            2,
+            26,
+            i(0),
+            i(1) != 0,
+            i(2),
+            platform::resolve_target_thread(caller, i(3)),
+        ) as f64),
+        20 => Ok(platform::register_listener_impl(
+            &rt,
+            2,
+            27,
+            i(0),
+            i(1) != 0,
+            i(2),
+            platform::resolve_target_thread(caller, i(3)),
+        ) as f64),
+        21 => Ok(platform::register_listener_impl(
+            &rt,
+            i(0),
+            2,
+            i(1),
+            i(2) != 0,
+            i(3),
+            platform::resolve_target_thread(caller, i(4)),
+        ) as f64),
+        22 => Ok(platform::register_listener_impl(
+            &rt,
+            i(0),
+            3,
+            i(1),
+            i(2) != 0,
+            i(3),
+            platform::resolve_target_thread(caller, i(4)),
+        ) as f64),
+        23 => Ok(platform::register_listener_impl(
+            &rt,
+            i(0),
+            5,
+            i(1),
+            i(2) != 0,
+            i(3),
+            platform::resolve_target_thread(caller, i(4)),
+        ) as f64),
+        24 => Ok(platform::register_listener_impl(
+            &rt,
+            i(0),
+            33,
+            i(1),
+            i(2) != 0,
+            i(3),
+            platform::resolve_target_thread(caller, i(4)),
+        ) as f64),
+        25 => Ok(platform::register_listener_impl(
+            &rt,
+            i(0),
+            34,
+            i(1),
+            i(2) != 0,
+            i(3),
+            platform::resolve_target_thread(caller, i(4)),
+        ) as f64),
+        26 => Ok(platform::register_listener_impl(
+            &rt,
+            i(0),
+            8,
+            i(1),
+            i(2) != 0,
+            i(3),
+            platform::resolve_target_thread(caller, i(4)),
+        ) as f64),
+        27 => Ok(platform::register_listener_impl(
+            &rt,
+            i(0),
+            6,
+            i(1),
+            i(2) != 0,
+            i(3),
+            platform::resolve_target_thread(caller, i(4)),
+        ) as f64),
+        28 => Ok(platform::register_listener_impl(
+            &rt,
+            i(0),
+            38,
+            i(1),
+            i(2) != 0,
+            i(3),
+            platform::resolve_target_thread(caller, i(4)),
+        ) as f64),
+        29 => Ok(platform::register_listener_impl(
+            &rt,
+            i(0),
+            25,
+            i(1),
+            i(2) != 0,
+            i(3),
+            platform::resolve_target_thread(caller, i(4)),
+        ) as f64),
+        30 => Ok(platform::register_listener_impl(
+            &rt,
+            i(0),
+            23,
+            i(1),
+            i(2) != 0,
+            i(3),
+            platform::resolve_target_thread(caller, i(4)),
+        ) as f64),
+        31 => Ok(platform::register_listener_impl(
+            &rt,
+            i(0),
+            24,
+            i(1),
+            i(2) != 0,
+            i(3),
+            platform::resolve_target_thread(caller, i(4)),
+        ) as f64),
+        32 => Ok(platform::register_listener_impl(
+            &rt,
+            i(0),
+            22,
+            i(1),
+            i(2) != 0,
+            i(3),
+            platform::resolve_target_thread(caller, i(4)),
+        ) as f64),
+        33 => Ok(platform::register_listener_impl(
+            &rt,
+            i(0),
+            9,
+            i(1),
+            i(2) != 0,
+            i(3),
+            platform::resolve_target_thread(caller, i(4)),
+        ) as f64),
         34 => Ok(network::ws_close_impl(&rt, i(0), i(1), i(2))? as f64),
         35 => Ok(network::ws_delete_impl(caller, i(0))? as f64),
         36 => Ok(network::ws_new_impl(caller, i(0))? as f64),

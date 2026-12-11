@@ -7,9 +7,60 @@ use crate::runtime::{
     EventListener, LiveRuntimeUnwind, MainThreadTask, PlatformInputEvent, RuntimeState, StoreState,
     WorkerTask,
 };
+use crate::text_input::{Alignment, TextBox, TextEdit, TextUpdate};
 use crate::wasi;
 
 pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
+    linker.func_wrap(
+        "env",
+        "install_raf_frame_pacing",
+        |caller: Caller<'_, StoreState>, adaptive: i32| {
+            *caller.data().runtime.frame_pacing.lock().unwrap() =
+                Some(crate::runtime::FramePacing {
+                    ready: false,
+                    count: 0,
+                    rafs_per_swap: 1,
+                    adaptive: adaptive != 0,
+                    last_swap: None,
+                });
+        },
+    )?;
+    linker.func_wrap("env", "raf_swap_count", |caller: Caller<'_, StoreState>| {
+        caller
+            .data()
+            .runtime
+            .frame_pacing
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |pacing| pacing.count)
+    })?;
+    linker.func_wrap(
+        "env",
+        "swap_raf_frame_now",
+        |caller: Caller<'_, StoreState>| {
+            let _ = caller.data().runtime.swap_frame(true);
+        },
+    )?;
+    linker.func_wrap("env", "raf_interval_ms", || crate::runtime::RAF_INTERVAL_MS)?;
+    linker.func_wrap(
+        "env",
+        "set_rafs_per_swap",
+        |caller: Caller<'_, StoreState>, count: i32| {
+            if let Some(pacing) = caller.data().runtime.frame_pacing.lock().unwrap().as_mut() {
+                pacing.rafs_per_swap = count.max(1);
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "env",
+        "mark_raf_frame_ready",
+        |caller: Caller<'_, StoreState>| {
+            if let Some(pacing) = caller.data().runtime.frame_pacing.lock().unwrap().as_mut() {
+                pacing.ready = true;
+            }
+        },
+    )?;
     linker.func_wrap(
         "env",
         "emscripten_outn",
@@ -200,13 +251,7 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
         "env",
         "emscripten_resize_heap",
         |caller: Caller<'_, StoreState>, requested_size: i32| -> i32 {
-            i32::from(
-                caller
-                    .data()
-                    .runtime
-                    .memory
-                    .grow_to(requested_size as u32),
-            )
+            i32::from(caller.data().runtime.memory.grow_to(requested_size as u32))
         },
     )?;
 
@@ -258,7 +303,13 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
         "env",
         "emscripten_get_device_pixel_ratio",
         |caller: Caller<'_, StoreState>| -> f64 {
-            caller.data().runtime.platform.lock().unwrap().device_pixel_ratio
+            caller
+                .data()
+                .runtime
+                .platform
+                .lock()
+                .unwrap()
+                .device_pixel_ratio
         },
     )?;
 
@@ -266,7 +317,13 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
         "env",
         "get_effective_device_pixel_ratio",
         |caller: Caller<'_, StoreState>| -> f64 {
-            caller.data().runtime.platform.lock().unwrap().device_pixel_ratio
+            caller
+                .data()
+                .runtime
+                .platform
+                .lock()
+                .unwrap()
+                .device_pixel_ratio
         },
     )?;
 
@@ -477,8 +534,13 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
                     .unwrap_or_default()
             };
             let upper = mapped.to_uppercase();
-            let text = if upper.len() == mapped.len() { &upper } else { &mapped };
-            rt.memory.write_cstr(out_ptr, text, max_len.max(0) as usize)?;
+            let text = if upper.len() == mapped.len() {
+                &upper
+            } else {
+                &mapped
+            };
+            rt.memory
+                .write_cstr(out_ptr, text, max_len.max(0) as usize)?;
             Ok(())
         },
     )?;
@@ -486,37 +548,111 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
     linker.func_wrap(
         "env",
         "sync_text_and_pos",
-        |caller: Caller<'_, StoreState>, text_ptr: i32, _start: i32, _end: i32| -> Result<()> {
+        |caller: Caller<'_, StoreState>, text_ptr: i32, start: i32, end: i32| -> Result<()> {
             let rt = &caller.data().runtime;
-            let val = rt.memory.read_cstr(text_ptr)?;
-            rt.platform.lock().unwrap().text_value = val;
+            let value = rt.memory.read_cstr(text_ptr)?;
+            if let Some(text_box) = &mut rt.platform.lock().unwrap().text_box {
+                text_box.set_text(value);
+                text_box.set_selection(start, end);
+            }
             Ok(())
         },
     )?;
     linker.func_wrap(
         "env",
         "setup_font",
-        |_a: i32, _b: i32, _c: i32, _d: f32, _e: i32, _f: i32| {},
+        |caller: Caller<'_, StoreState>,
+         _: i32,
+         _: i32,
+         weight: i32,
+         size: f32,
+         italic: i32,
+         _: i32| {
+            if let Some(input) = &mut caller.data().runtime.platform.lock().unwrap().text_box {
+                input.style.font_size = size;
+                input.style.font_weight = if weight > 0 { weight.min(999) } else { 400 };
+                input.style.italic = italic != 0;
+            }
+        },
     )?;
-    linker.func_wrap("env", "set_text_box_horiz_alignment", |_align: i32| {})?;
-    linker.func_wrap("env", "set_text_box_vert_alignment", |_align: i32| {})?;
-    linker.func_wrap("env", "set_text_color", |_r: f32, _g: f32, _b: f32, _a: f32| {})?;
-    linker.func_wrap("env", "blur_text_input", || {})?;
-    linker.func_wrap("env", "reset_current_text_input", || {})?;
-    linker.func_wrap("env", "focus_text_input", || {})?;
-    linker.func_wrap("env", "set_text_box_overlay", |_overlay: i32| {})?;
+    for (name, horizontal) in [
+        ("set_text_box_horiz_alignment", true),
+        ("set_text_box_vert_alignment", false),
+    ] {
+        linker.func_wrap(
+            "env",
+            name,
+            move |caller: Caller<'_, StoreState>, ptr: i32| -> Result<()> {
+                let rt = &caller.data().runtime;
+                let alignment = Alignment::from_css(&rt.memory.read_cstr(ptr)?);
+                if let Some(input) = &mut rt.platform.lock().unwrap().text_box {
+                    if horizontal {
+                        input.style.horizontal = alignment;
+                    } else {
+                        input.style.vertical = alignment;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+    }
+    linker.func_wrap(
+        "env",
+        "set_text_color",
+        |caller: Caller<'_, StoreState>, r: f32, g: f32, b: f32, a: f32| {
+            if let Some(input) = &mut caller.data().runtime.platform.lock().unwrap().text_box {
+                input.style.color = [r, g, b, a].map(|value| {
+                    if value.is_finite() {
+                        value.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    }
+                });
+            }
+        },
+    )?;
+    for (name, focused) in [("blur_text_input", false), ("focus_text_input", true)] {
+        linker.func_wrap("env", name, move |caller: Caller<'_, StoreState>| {
+            if let Some(text_box) = &mut caller.data().runtime.platform.lock().unwrap().text_box {
+                text_box.focused = focused;
+            }
+        })?;
+    }
+    linker.func_wrap(
+        "env",
+        "reset_current_text_input",
+        |caller: Caller<'_, StoreState>| {
+            caller.data().runtime.platform.lock().unwrap().text_box = None;
+        },
+    )?;
+    linker.func_wrap(
+        "env",
+        "set_text_box_overlay",
+        |caller: Caller<'_, StoreState>, overlay: i32| {
+            if let Some(input) = &mut caller.data().runtime.platform.lock().unwrap().text_box {
+                input.overlay = overlay != 0;
+            }
+        },
+    )?;
     linker.func_wrap(
         "env",
         "update_text_box_rect",
-        |_x: f32, _y: f32, _w: f32, _h: f32| {},
+        |caller: Caller<'_, StoreState>, x: f32, y: f32, w: f32, h: f32| {
+            if let Some(input) = &mut caller.data().runtime.platform.lock().unwrap().text_box {
+                input.style.rect = [x, y, w, h];
+            }
+        },
     )?;
     linker.func_wrap(
         "env",
         "choose_current_text_input",
-        |caller: Caller<'_, StoreState>, kind_ptr: i32, _ml: i32, _b: i32| -> Result<()> {
+        |caller: Caller<'_, StoreState>, kind_ptr: i32, multiline: i32, _: i32| -> Result<()> {
             let rt = &caller.data().runtime;
             let kind = rt.memory.read_cstr(kind_ptr)?;
-            rt.platform.lock().unwrap().text_input_kind = kind;
+            let multiline = multiline != 0 && matches!(kind.as_str(), "text" | "no-suggestions");
+            let mut input = TextBox::new(multiline);
+            input.password = kind == "password";
+            rt.platform.lock().unwrap().text_box = Some(input);
             Ok(())
         },
     )?;
@@ -525,11 +661,160 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
         "copy_pending_text",
         |caller: Caller<'_, StoreState>, dst_ptr: i32| -> Result<()> {
             let rt = &caller.data().runtime;
-            let bytes = rt.platform.lock().unwrap().pending_text.clone();
+            let platform = rt.platform.lock().unwrap();
+            let bytes = &platform.pending_text;
             if !bytes.is_empty() {
-                rt.memory.write_bytes(dst_ptr, &bytes)?;
+                rt.memory.write_bytes(dst_ptr, bytes)?;
             }
             Ok(())
+        },
+    )?;
+    for (legacy, current) in [
+        ("setup_font", "html_text_input_set_font"),
+        ("update_text_box_rect", "html_text_input_set_rect"),
+        (
+            "set_text_box_horiz_alignment",
+            "html_text_input_set_x_alignment",
+        ),
+        (
+            "set_text_box_vert_alignment",
+            "html_text_input_set_y_alignment",
+        ),
+        ("set_text_color", "html_text_input_set_text_color"),
+        ("set_text_box_overlay", "html_text_input_set_overlay"),
+        ("focus_text_input", "html_text_input_focus"),
+        ("blur_text_input", "html_text_input_blur"),
+        ("reset_current_text_input", "html_text_input_hide"),
+        ("shift_canvas", "html_text_input_shift_canvas"),
+    ] {
+        linker.alias("env", legacy, "env", current)?;
+    }
+    // The native host has no HTML input overlay. Keep the text state used by
+    // the input bridge and accept the browser's layout-only settings.
+    linker.func_wrap("env", "html_text_input_set_line_height", |_: f32| {})?;
+    linker.func_wrap(
+        "env",
+        "html_text_input_set_clip_insets",
+        |caller: Caller<'_, StoreState>, top: f32, right: f32, bottom: f32, left: f32| {
+            if let Some(input) = &mut caller.data().runtime.platform.lock().unwrap().text_box {
+                input.style.clip = [top, right, bottom, left].map(|value| value.max(0.0));
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "env",
+        "html_text_input_set_read_only",
+        |caller: Caller<'_, StoreState>, read_only: i32| {
+            if let Some(text_box) = &mut caller.data().runtime.platform.lock().unwrap().text_box {
+                text_box.read_only = read_only != 0;
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "env",
+        "html_text_input_set_selection",
+        |caller: Caller<'_, StoreState>, cursor: i32, anchor: i32| {
+            if let Some(text_box) = &mut caller.data().runtime.platform.lock().unwrap().text_box {
+                text_box.set_selection(anchor, cursor);
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "env",
+        "html_text_input_show",
+        |caller: Caller<'_, StoreState>,
+         kind: i32,
+         _: i32,
+         textarea: i32,
+         multiline: i32,
+         _: i32|
+         -> Result<()> {
+            let rt = &caller.data().runtime;
+            let mut input = TextBox::new(textarea != 0 && multiline != 0);
+            input.password = textarea == 0 && rt.memory.read_cstr(kind)? == "password";
+            rt.platform.lock().unwrap().text_box = Some(input);
+            Ok(())
+        },
+    )?;
+    linker.func_wrap(
+        "env",
+        "html_text_input_set_text",
+        |caller: Caller<'_, StoreState>, ptr: i32, len: i32| -> Result<()> {
+            let rt = &caller.data().runtime;
+            let value = rt.memory.read_utf8(ptr, Some(len.max(0) as usize))?;
+            if let Some(text_box) = &mut rt.platform.lock().unwrap().text_box {
+                text_box.set_text(value);
+            }
+            Ok(())
+        },
+    )?;
+    linker.func_wrap(
+        "env",
+        "html_text_input_copy_pending_text",
+        |caller: Caller<'_, StoreState>, ptr: i32, len: i32| -> Result<()> {
+            let rt = &caller.data().runtime;
+            let platform = rt.platform.lock().unwrap();
+            let bytes =
+                &platform.pending_text[..platform.pending_text.len().min(len.max(0) as usize)];
+            rt.memory.write_bytes(ptr, bytes)
+        },
+    )?;
+
+    linker.func_wrap(
+        "env",
+        "emscripten_get_visibility_status",
+        |caller: Caller<'_, StoreState>, ptr: i32| -> Result<i32> {
+            let rt = &caller.data().runtime;
+            write_visibility(rt, ptr)?;
+            Ok(0)
+        },
+    )?;
+    linker.func_wrap(
+        "env",
+        "emscripten_set_visibilitychange_callback_on_thread",
+        |caller: Caller<'_, StoreState>,
+         user_data: i32,
+         capture: i32,
+         callback: i32,
+         target_thread: i32| {
+            register_listener_impl(
+                &caller.data().runtime,
+                1,
+                21,
+                user_data,
+                capture != 0,
+                callback,
+                target_thread,
+            )
+        },
+    )?;
+
+    // The browser's independent WebTransport probe is unavailable. The client
+    // can still use the native RNA transport through its own host imports.
+    linker.func_wrap(
+        "env",
+        "js_web_client_start_webtransport_probe",
+        |caller: Caller<'_, StoreState>, _: i32, _: i32| {
+            caller
+                .data()
+                .runtime
+                .platform
+                .lock()
+                .unwrap()
+                .webtransport_probe_pending = true;
+        },
+    )?;
+    linker.func_wrap(
+        "env",
+        "js_web_client_take_webtransport_probe_result",
+        |caller: Caller<'_, StoreState>, ptr: i32, len: i32| -> Result<i32> {
+            let rt = &caller.data().runtime;
+            if !std::mem::take(&mut rt.platform.lock().unwrap().webtransport_probe_pending) {
+                return Ok(0);
+            }
+            rt.memory
+                .write_cstr(ptr, "unsupported", len.max(0) as usize)?;
+            Ok(1)
         },
     )?;
 
@@ -561,7 +846,8 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
                 .get(&key)
                 .map(String::as_str)
                 .unwrap_or("");
-            rt.memory.write_cstr(out_ptr, val, max_len.max(0) as usize)?;
+            rt.memory
+                .write_cstr(out_ptr, val, max_len.max(0) as usize)?;
             println!("[HostInfo] string({key:?}) -> {val:?}");
             Ok(())
         },
@@ -612,6 +898,16 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
     )?;
     linker.func_wrap(
         "env",
+        "clear_crash_attribute",
+        |caller: Caller<'_, StoreState>, ptr: i32| -> Result<()> {
+            let rt = &caller.data().runtime;
+            let key = rt.memory.read_cstr(ptr)?;
+            rt.platform.lock().unwrap().crash_attributes.remove(&key);
+            Ok(())
+        },
+    )?;
+    linker.func_wrap(
+        "env",
         "report_crash",
         |caller: Caller<'_, StoreState>,
          err_type: i32,
@@ -626,6 +922,12 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
             let lang = m.read_cstr(lang).unwrap_or_default();
             let th = m.read_cstr(thread).unwrap_or_default();
             eprintln!("[CrashReporter] type={t} lang={lang} thread={th}: {msg}");
+            if caller.data().runtime.config.verbose {
+                eprintln!(
+                    "[CrashReporter] {}",
+                    wasmtime::WasmBacktrace::force_capture(&caller)
+                );
+            }
             Ok(())
         },
     )?;
@@ -689,12 +991,7 @@ pub fn set_canvas_size_impl(rt: &RuntimeState, _target: i32, w: i32, h: i32) -> 
     0
 }
 
-pub fn get_css_size_impl(
-    rt: &RuntimeState,
-    _target: i32,
-    w_ptr: i32,
-    h_ptr: i32,
-) -> Result<i32> {
+pub fn get_css_size_impl(rt: &RuntimeState, _target: i32, w_ptr: i32, h_ptr: i32) -> Result<i32> {
     let (w, h, dpr) = {
         let p = rt.platform.lock().unwrap();
         (p.width, p.height, p.device_pixel_ratio)
@@ -766,6 +1063,167 @@ pub fn register_listener_impl(
     0
 }
 
+pub(crate) fn dispatch_text_edit(
+    mut store: impl AsContextMut<Data = StoreState>,
+    inst: Instance,
+    edit: TextEdit,
+) -> Result<()> {
+    let rt = store.as_context().data().runtime.clone();
+    #[cfg(windows)]
+    let edit = if let TextEdit::Clipboard { owner, copy } = edit {
+        let result = if copy {
+            let selection = rt
+                .platform
+                .lock()
+                .unwrap()
+                .text_box
+                .as_ref()
+                .and_then(TextBox::selected_text)
+                .map(str::to_owned);
+            if let Some(selection) = selection {
+                crate::windows_text::copy(owner, &selection).map(|()| None)
+            } else {
+                return Ok(());
+            }
+        } else {
+            let editable = rt
+                .platform
+                .lock()
+                .unwrap()
+                .text_box
+                .as_ref()
+                .is_some_and(|input| input.focused && !input.read_only);
+            if !editable {
+                return Ok(());
+            }
+            crate::windows_text::paste(owner)
+        };
+        match result {
+            Ok(Some(text)) => TextEdit::Paste(text),
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                if rt.config.verbose {
+                    eprintln!("[TextInput] Clipboard access failed: {err}");
+                }
+                return Ok(());
+            }
+        }
+    } else {
+        edit
+    };
+    let change = {
+        let mut platform = rt.platform.lock().unwrap();
+        let Some(text_box) = &mut platform.text_box else {
+            return Ok(());
+        };
+        match text_box.apply(edit) {
+            None => return Ok(()),
+            Some(TextUpdate::Submit) => None,
+            Some(TextUpdate::Changed) => {
+                let (anchor, cursor) = text_box.selection();
+                let (anchor, cursor) = if rt.web_client_abi == crate::em_asm::WebClientAbi::Legacy {
+                    (anchor.min(cursor), anchor.max(cursor))
+                } else {
+                    (anchor, cursor)
+                };
+                platform.pending_text = text_box.value.as_bytes().to_vec();
+                Some((platform.pending_text.len() as i32, anchor, cursor))
+            }
+        }
+    };
+    // The guest calls copy_pending_text from inside on_virtual_text_changed.
+    if let Some(args) = change {
+        if let Ok(callback) =
+            inst.get_typed_func::<(i32, i32, i32), ()>(&mut store, "on_virtual_text_changed")
+        {
+            callback.call(&mut store, args)?;
+        }
+    } else if let Ok(callback) = inst.get_typed_func::<(), ()>(&mut store, "on_return_pressed") {
+        callback.call(&mut store, ())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::em_asm::WebClientAbi;
+    use crate::memory::SharedMem;
+    use crate::runtime::RuntimeConfig;
+    use wasmtime::{Config, Engine, MemoryType, Module, SharedMemory, Store};
+
+    #[test]
+    fn focused_text_box_delivers_text_and_submit_to_guest() -> Result<()> {
+        let engine = Engine::new(Config::new().wasm_threads(true).shared_memory(true))?;
+        let memory = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+        let rt = RuntimeState::new(
+            engine.clone(),
+            SharedMem::new(memory.clone()),
+            RuntimeConfig {
+                enable_audio: false,
+                ..RuntimeConfig::default()
+            },
+            None,
+            WebClientAbi::WebClient750,
+        );
+        let mut linker = Linker::new(&engine);
+        register(&mut linker)?;
+        let mut store = Store::new(&engine, StoreState::main_thread(rt.clone()));
+        linker.define(&store, "env", "memory", memory)?;
+        let module = Module::new(
+            &engine,
+            r#"(module
+                (import "env" "memory" (memory 1 1 shared))
+                (import "env" "html_text_input_show" (func $show (param i32 i32 i32 i32 i32)))
+                (import "env" "html_text_input_focus" (func $focus))
+                (import "env" "html_text_input_blur" (func $blur))
+                (import "env" "html_text_input_set_text" (func $text (param i32 i32)))
+                (import "env" "html_text_input_set_selection" (func $selection (param i32 i32)))
+                (import "env" "html_text_input_set_overlay" (func $overlay (param i32)))
+                (import "env" "html_text_input_set_rect" (func $rect (param f32 f32 f32 f32)))
+                (import "env" "html_text_input_copy_pending_text" (func $copy (param i32 i32)))
+                (data (i32.const 32) "abc")
+                (func (export "open")
+                    i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $show
+                    i32.const 32 i32.const 3 call $text
+                    i32.const 1 i32.const 2 call $selection
+                    f32.const 8 f32.const 10 f32.const 200 f32.const 28 call $rect
+                    i32.const 1 call $overlay
+                    call $focus)
+                (func (export "on_virtual_text_changed") (param $bytes i32) (param $anchor i32)
+                                                        (param $cursor i32)
+                    i32.const 64 local.get $bytes call $copy
+                    i32.const 4 local.get $bytes i32.store
+                    i32.const 8 local.get $anchor i32.store
+                    i32.const 12 local.get $cursor i32.store)
+                (func (export "on_return_pressed")
+                    i32.const 16 i32.const 1 i32.store
+                    call $blur))"#,
+        )?;
+        let inst = linker.instantiate(&mut store, &module)?;
+        inst.get_typed_func::<(), ()>(&mut store, "open")?
+            .call(&mut store, ())?;
+
+        dispatch_text_edit(&mut store, inst, TextEdit::Insert("ёж".into()))?;
+        assert_eq!(rt.memory.read_utf8(64, Some(6))?, "aёжc");
+        assert_eq!(rt.memory.read_i32(4)?, 6);
+        assert_eq!(rt.memory.read_i32(8)?, 5);
+        assert_eq!(rt.memory.read_i32(12)?, 5);
+        #[cfg(windows)]
+        {
+            let state = rt.platform.lock().unwrap();
+            let view = state.text_box.as_ref().and_then(TextBox::view).unwrap();
+            assert_eq!(String::from_utf16_lossy(&view.text), "aёжc");
+            assert_eq!(view.style.rect, [8.0, 10.0, 200.0, 28.0]);
+        }
+        dispatch_text_edit(&mut store, inst, TextEdit::Enter)?;
+        assert_eq!(rt.memory.read_i32(16)?, 1);
+        dispatch_text_edit(&mut store, inst, TextEdit::Insert("x".into()))?;
+        assert_eq!(rt.memory.read_i32(4)?, 6);
+        Ok(())
+    }
+}
+
 pub fn dispatch_input_event(
     mut store: impl AsContextMut<Data = StoreState>,
     inst: Instance,
@@ -776,15 +1234,31 @@ pub fn dispatch_input_event(
 
     let event_type_id = match &ev {
         PlatformInputEvent::Key { is_down, .. } => {
-            if *is_down { 2 } else { 3 }
+            if *is_down {
+                2
+            } else {
+                3
+            }
         }
         PlatformInputEvent::MouseButton { is_down, .. } => {
-            if *is_down { 5 } else { 6 }
+            if *is_down {
+                5
+            } else {
+                6
+            }
         }
         PlatformInputEvent::MouseMove { .. } => 8,
         PlatformInputEvent::MouseWheel { .. } => 9,
         PlatformInputEvent::Focus { focused } => {
-            if *focused { 13 } else { 12 }
+            if *focused {
+                13
+            } else {
+                12
+            }
+        }
+        PlatformInputEvent::VisibilityChanged { visible } => {
+            rt.platform.lock().unwrap().visible = *visible;
+            21
         }
     };
 
@@ -850,7 +1324,9 @@ pub fn dispatch_input_event(
             if buf == 0 {
                 return Ok(());
             }
-            write_mouse_event(&rt, buf, ts, x, y, 0, 0, button, buttons, ctrl, shift, alt, meta)?;
+            write_mouse_event(
+                &rt, buf, ts, x, y, 0, 0, button, buttons, ctrl, shift, alt, meta,
+            )?;
             (buf, 64)
         }
         PlatformInputEvent::MouseMove {
@@ -868,7 +1344,9 @@ pub fn dispatch_input_event(
             if buf == 0 {
                 return Ok(());
             }
-            write_mouse_event(&rt, buf, ts, x, y, dx, dy, 0, buttons, ctrl, shift, alt, meta)?;
+            write_mouse_event(
+                &rt, buf, ts, x, y, dx, dy, 0, buttons, ctrl, shift, alt, meta,
+            )?;
             (buf, 64)
         }
         PlatformInputEvent::MouseWheel {
@@ -904,26 +1382,31 @@ pub fn dispatch_input_event(
             rt.memory.write_cstr(buf + 128, "canvas", 128)?;
             (buf, 256)
         }
+        PlatformInputEvent::VisibilityChanged { .. } => {
+            let buf = ensure_event_buf(&mut store, inst, &rt, EventBufKind::Visibility, 8)?;
+            if buf == 0 {
+                return Ok(());
+            }
+            write_visibility(&rt, buf)?;
+            (buf, 8)
+        }
     };
 
     let main_ptr = rt.main_pthread_ptr.load(Ordering::SeqCst);
     for l in listeners {
         if l.target_thread == 0 || l.target_thread == main_ptr {
             if let Some(table) = inst.get_table(&mut store, "__indirect_function_table") {
-                if let Some(Ref::Func(Some(func))) =
-                    table.get(&mut store, l.callback as u32 as u64)
+                if let Some(Ref::Func(Some(func))) = table.get(&mut store, l.callback as u32 as u64)
                 {
                     if let Ok(typed) = func.typed::<(i32, i32, i32), i32>(&store) {
                         let _ = typed.call(&mut store, (event_type_id, ev_ptr, l.user_data));
                     }
                 }
             }
-        } else if let Ok(run_cb) = inst
-            .get_typed_func::<(i32, i32, i32, i32, i32, i32), ()>(
-                &mut store,
-                "_emscripten_run_callback_on_thread",
-            )
-        {
+        } else if let Ok(run_cb) = inst.get_typed_func::<(i32, i32, i32, i32, i32, i32), ()>(
+            &mut store,
+            "_emscripten_run_callback_on_thread",
+        ) {
             let _ = run_cb.call(
                 &mut store,
                 (
@@ -939,6 +1422,12 @@ pub fn dispatch_input_event(
     }
 
     Ok(())
+}
+
+fn write_visibility(rt: &RuntimeState, ptr: i32) -> Result<()> {
+    let visible = rt.platform.lock().unwrap().visible;
+    rt.memory.write_u8(ptr, u8::from(!visible))?;
+    rt.memory.write_i32(ptr + 4, i32::from(visible))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -984,6 +1473,7 @@ enum EventBufKind {
     Mouse,
     Wheel,
     Focus,
+    Visibility,
 }
 
 fn ensure_event_buf(
@@ -1000,6 +1490,7 @@ fn ensure_event_buf(
             EventBufKind::Mouse => p.mouse_event_buf,
             EventBufKind::Wheel => p.wheel_event_buf,
             EventBufKind::Focus => p.focus_event_buf,
+            EventBufKind::Visibility => p.visibility_event_buf,
         };
         if existing != 0 {
             return Ok(existing);
@@ -1014,6 +1505,7 @@ fn ensure_event_buf(
             EventBufKind::Mouse => p.mouse_event_buf = ptr,
             EventBufKind::Wheel => p.wheel_event_buf = ptr,
             EventBufKind::Focus => p.focus_event_buf = ptr,
+            EventBufKind::Visibility => p.visibility_event_buf = ptr,
         }
     }
     Ok(ptr)

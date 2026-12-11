@@ -35,7 +35,11 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
     linker.func_wrap(
         "wasi_snapshot_preview1",
         "clock_time_get",
-        |caller: Caller<'_, StoreState>, clock_id: i32, _precision: i64, out_ptr: i32| -> Result<i32> {
+        |caller: Caller<'_, StoreState>,
+         clock_id: i32,
+         _precision: i64,
+         out_ptr: i32|
+         -> Result<i32> {
             let rt = &caller.data().runtime;
             let ns: u64 = match clock_id {
                 0 => SystemTime::now()
@@ -90,7 +94,12 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
     linker.func_wrap(
         "env",
         "_tzset_js",
-        |caller: Caller<'_, StoreState>, tz_ptr: i32, dst_ptr: i32, std_ptr: i32, dst_name_ptr: i32| -> Result<()> {
+        |caller: Caller<'_, StoreState>,
+         tz_ptr: i32,
+         dst_ptr: i32,
+         std_ptr: i32,
+         dst_name_ptr: i32|
+         -> Result<()> {
             let mem = &caller.data().runtime.memory;
             mem.write_i32(tz_ptr, 0)?;
             mem.write_i32(dst_ptr, 0)?;
@@ -129,15 +138,11 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
 
 pub fn proc_exit_impl(rt: &RuntimeState, code: i32) -> Result<()> {
     rt.exit_code.store(code, Ordering::SeqCst);
-    rt.should_exit.store(true, Ordering::SeqCst);
+    rt.stop();
     Err(Error::new(ExitStatus(code)))
 }
 
-pub fn environ_sizes_get_impl(
-    rt: &RuntimeState,
-    count_ptr: i32,
-    buf_size_ptr: i32,
-) -> Result<i32> {
+pub fn environ_sizes_get_impl(rt: &RuntimeState, count_ptr: i32, buf_size_ptr: i32) -> Result<i32> {
     let vars = &rt.config.env_vars;
     let total_bytes: usize = vars.iter().map(|(k, v)| k.len() + 1 + v.len() + 1).sum();
     rt.memory.write_u32(count_ptr, vars.len() as u32)?;

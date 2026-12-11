@@ -430,7 +430,9 @@ impl Drop for CpalAudioBackend {
         self.notify_pump();
         self.send_stream_cmd(StreamCmd::Shutdown);
         let _ = self.cmd_tx.lock().unwrap().take();
-        if let Some(h) = self.pump_thread.lock().unwrap().take() {
+        if let Some(h) = self.pump_thread.lock().unwrap().take()
+            && h.thread().id() != thread::current().id()
+        {
             let _ = h.join();
         }
         if let Some(h) = self.stream_thread.lock().unwrap().take() {
@@ -597,7 +599,8 @@ impl AudioBackend for CpalAudioBackend {
         for f in 0..fr {
             for c in 0..ch {
                 let idx = (c * fr + f) * 4;
-                let sample = f32::from_le_bytes([raw[idx], raw[idx + 1], raw[idx + 2], raw[idx + 3]]);
+                let sample =
+                    f32::from_le_bytes([raw[idx], raw[idx + 1], raw[idx + 2], raw[idx + 3]]);
                 if fb.fifo_interleaved.len() < max_samples {
                     fb.fifo_interleaved.push_back(sample);
                 }
@@ -752,11 +755,15 @@ impl CallbackCtx {
             f32::from_bits(self.volume_bits.load(Ordering::Relaxed))
         };
 
-        if self.worklet_connected.load(Ordering::Acquire) && self.try_render_fastpath(out, dev_ch, total_frames, gain) {
+        if self.worklet_connected.load(Ordering::Acquire)
+            && self.try_render_fastpath(out, dev_ch, total_frames, gain)
+        {
             return;
         }
 
-        if self.script_connected.load(Ordering::Acquire) || self.worklet_connected.load(Ordering::Acquire) {
+        if self.script_connected.load(Ordering::Acquire)
+            || self.worklet_connected.load(Ordering::Acquire)
+        {
             self.render_from_fallback_fifo(out, dev_ch, total_frames, gain);
         }
     }
@@ -1041,7 +1048,8 @@ mod tests {
         let half1_r = [-0.5f32, -0.6, -0.7, -0.8];
 
         for i in 0..4 {
-            mem.write_f32(data_offset + (i * 4) as i32, half0_l[i]).unwrap();
+            mem.write_f32(data_offset + (i * 4) as i32, half0_l[i])
+                .unwrap();
             mem.write_f32(data_offset + ((4 + i) * 4) as i32, half0_r[i])
                 .unwrap();
             mem.write_f32(data_offset + ((8 + i) * 4) as i32, half1_l[i])

@@ -9,7 +9,7 @@ use wasmtime::{
 use crate::runtime::StoreState;
 
 /// Потокобезопасная обёртка над `SharedMemory` Wasmtime.
-/// Все чтения/записи выполняются через `AtomicU8::from_ptr` / `AtomicI32::from_ptr`,
+/// Все чтения/записи выполняются через атомики,
 /// что исключает UB от гонок данных в Rust 2024 при работе с многопоточным WASM.
 #[derive(Clone)]
 pub struct SharedMem {
@@ -46,36 +46,56 @@ impl SharedMem {
         self.inner.data()
     }
 
-    pub fn read_bytes(&self, ptr: i32, len: usize) -> Result<Vec<u8>> {
+    fn read_range(&self, ptr: i32, len: usize) -> Result<&[UnsafeCell<u8>]> {
         let start = ptr as u32 as usize;
         let slice = self.slice();
         let end = start
             .checked_add(len)
             .ok_or_else(|| format_err!("memory read overflow: ptr={start:#x}, len={len}"))?;
-        if end > slice.len() {
-            bail!(
+        slice.get(start..end).ok_or_else(|| {
+            format_err!(
                 "memory read out of bounds: {start:#x}..{end:#x} > {:#x}",
                 slice.len()
-            );
+            )
+        })
+    }
+
+    fn read_array<const N: usize>(&self, ptr: i32) -> Result<[u8; N]> {
+        let src = self.read_range(ptr, N)?;
+        let mut out = [0; N];
+        if N == 8 && src.as_ptr().addr() % 8 == 0 {
+            // SAFETY: the range contains eight bytes and its address is aligned.
+            let word = unsafe { AtomicU64::from_ptr(src[0].get().cast::<u64>()) };
+            out.copy_from_slice(&word.load(Ordering::Relaxed).to_le_bytes());
+        } else {
+            for (dst, byte) in out.iter_mut().zip(src) {
+                // SAFETY: each byte is in bounds and shared memory is read atomically.
+                *dst = unsafe { AtomicU8::from_ptr(byte.get()) }.load(Ordering::Relaxed);
+            }
         }
+        Ok(out)
+    }
+
+    pub fn read_bytes(&self, ptr: i32, len: usize) -> Result<Vec<u8>> {
+        let slice = self.read_range(ptr, len)?;
         let mut out = Vec::with_capacity(len);
-        let mut cur = start;
+        let mut cur = 0;
         let base_addr = slice.as_ptr() as usize;
 
-        while cur < end && ((base_addr + cur) & 7) != 0 {
+        while cur < len && ((base_addr + cur) & 7) != 0 {
             // SAFETY: `slice[cur].get()` указывает на валидный байт в SharedMemory.
             let b = unsafe { AtomicU8::from_ptr(slice[cur].get()) }.load(Ordering::Relaxed);
             out.push(b);
             cur += 1;
         }
-        while cur + 8 <= end {
+        while cur + 8 <= len {
             // SAFETY: `base_addr + cur` выровнен на 8 байт и `cur..cur+8` в пределах SharedMemory.
             let word = unsafe { AtomicU64::from_ptr(slice[cur].get().cast::<u64>()) }
                 .load(Ordering::Relaxed);
             out.extend_from_slice(&word.to_le_bytes());
             cur += 8;
         }
-        while cur < end {
+        while cur < len {
             // SAFETY: `slice[cur].get()` указывает на валидный байт в SharedMemory.
             let b = unsafe { AtomicU8::from_ptr(slice[cur].get()) }.load(Ordering::Relaxed);
             out.push(b);
@@ -131,7 +151,7 @@ impl SharedMem {
     }
 
     pub fn read_u8(&self, ptr: i32) -> Result<u8> {
-        Ok(self.read_bytes(ptr, 1)?[0])
+        Ok(self.read_array::<1>(ptr)?[0])
     }
 
     pub fn write_u8(&self, ptr: i32, val: u8) -> Result<()> {
@@ -139,8 +159,7 @@ impl SharedMem {
     }
 
     pub fn read_u16(&self, ptr: i32) -> Result<u16> {
-        let b = self.read_bytes(ptr, 2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
+        Ok(u16::from_le_bytes(self.read_array(ptr)?))
     }
 
     pub fn write_u16(&self, ptr: i32, val: u16) -> Result<()> {
@@ -148,8 +167,7 @@ impl SharedMem {
     }
 
     pub fn read_i32(&self, ptr: i32) -> Result<i32> {
-        let b = self.read_bytes(ptr, 4)?;
-        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(i32::from_le_bytes(self.read_array(ptr)?))
     }
 
     pub fn read_u32(&self, ptr: i32) -> Result<u32> {
@@ -165,10 +183,7 @@ impl SharedMem {
     }
 
     pub fn read_i64(&self, ptr: i32) -> Result<i64> {
-        let b = self.read_bytes(ptr, 8)?;
-        Ok(i64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        Ok(i64::from_le_bytes(self.read_array(ptr)?))
     }
 
     pub fn read_u64(&self, ptr: i32) -> Result<u64> {
@@ -184,8 +199,7 @@ impl SharedMem {
     }
 
     pub fn read_f32(&self, ptr: i32) -> Result<f32> {
-        let b = self.read_bytes(ptr, 4)?;
-        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(f32::from_le_bytes(self.read_array(ptr)?))
     }
 
     pub fn write_f32(&self, ptr: i32, val: f32) -> Result<()> {
@@ -193,10 +207,7 @@ impl SharedMem {
     }
 
     pub fn read_f64(&self, ptr: i32) -> Result<f64> {
-        let b = self.read_bytes(ptr, 8)?;
-        Ok(f64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        Ok(f64::from_le_bytes(self.read_array(ptr)?))
     }
 
     pub fn write_f64(&self, ptr: i32, val: f64) -> Result<()> {
@@ -469,4 +480,29 @@ pub fn instance_realloc(
         }
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmtime::{Config, Engine, MemoryType};
+
+    #[test]
+    fn scalar_reads_support_unaligned_and_end_of_memory_addresses() -> Result<()> {
+        let engine = Engine::new(Config::new().wasm_threads(true).shared_memory(true))?;
+        let mem = SharedMem::new(SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?);
+        let end = mem.byte_len() as i32;
+        let bits = 0x0102_0304_0506_0708;
+        for ptr in [0, 1, end - 9, end - 8] {
+            mem.write_u64(ptr, bits)?;
+            assert_eq!(mem.read_u64(ptr)?, bits);
+            assert_eq!(mem.read_u32(ptr)?, 0x0506_0708);
+            assert_eq!(mem.read_u16(ptr)?, 0x0708);
+            assert_eq!(mem.read_u8(ptr)?, 0x08);
+        }
+        assert!(mem.read_u64(end - 7).is_err());
+        assert!(mem.read_u32(end - 3).is_err());
+        assert!(mem.read_u8(-1).is_err());
+        Ok(())
+    }
 }

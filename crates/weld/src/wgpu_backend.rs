@@ -1,40 +1,49 @@
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use winit::window::Window;
 
-use crate::backends::{WebGpuBackend, WgpuBufferMeta, WgpuTextureMeta, fill_default_wgpu_limits};
+use crate::PresentMode;
+use crate::backends::{GpuTimings, WebGpuBackend, WgpuBufferMeta, WgpuTextureMeta};
 use crate::memory::SharedMem;
 
 struct BufferEntry {
     buffer: wgpu::Buffer,
     meta: WgpuBufferMeta,
-    map_mode: Option<wgpu::MapMode>,
-    mapped_range: Option<(u64, u64)>,
+    mapping: Option<BufferMapping>,
+}
+
+enum BufferMapping {
+    Pending(Arc<Mutex<Option<bool>>>),
+    Write { start: u64, end: u64 },
+    ReadSnapshot,
 }
 
 struct TextureEntry {
     texture: wgpu::Texture,
     meta: WgpuTextureMeta,
-    width: u32,
-    height: u32,
-    format: wgpu::TextureFormat,
 }
 
 struct SurfaceState {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     preferred_format_id: i32,
-    supports_copy_dst: bool,
+    blitter: wgpu::util::TextureBlitter,
+    blit_source: Option<wgpu::Texture>,
+    pending_frame: Option<wgpu::Texture>,
 }
 
 pub struct RealWebGpu {
     device: Arc<wgpu::Device>,
+    device_lost: Arc<AtomicBool>,
     queue: Arc<wgpu::Queue>,
     adapter_vendor: String,
     adapter_renderer: String,
     surface_state: Mutex<SurfaceState>,
     device_queue_ids: Mutex<Option<(i32, i32)>>,
+    timings: Option<Mutex<GpuTimings>>,
 
     buffers: Mutex<HashMap<i32, BufferEntry>>,
     shaders: Mutex<HashMap<i32, wgpu::ShaderModule>>,
@@ -54,13 +63,17 @@ pub struct RealWebGpu {
 }
 
 impl RealWebGpu {
-    pub fn new(window: Arc<Window>) -> anyhow::Result<Self> {
+    pub fn new(
+        window: Arc<Window>,
+        present_mode: Option<PresentMode>,
+        verbose: bool,
+    ) -> anyhow::Result<Self> {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
+            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
 
@@ -85,8 +98,10 @@ impl RealWebGpu {
             wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D,
             wgpu::Features::TEXTURE_COMPRESSION_ETC2,
             wgpu::Features::TEXTURE_COMPRESSION_ASTC,
+            wgpu::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D,
             wgpu::Features::RG11B10UFLOAT_RENDERABLE,
             wgpu::Features::FLOAT32_FILTERABLE,
+            wgpu::Features::FLOAT32_BLENDABLE,
             wgpu::Features::TIMESTAMP_QUERY,
             wgpu::Features::DEPTH_CLIP_CONTROL,
             wgpu::Features::DEPTH32FLOAT_STENCIL8,
@@ -96,6 +111,7 @@ impl RealWebGpu {
             wgpu::Features::DUAL_SOURCE_BLENDING,
             wgpu::Features::CLIP_DISTANCES,
             wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
+            wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
         ];
         let mut required_features = wgpu::Features::empty();
         for f in desired_features {
@@ -104,7 +120,9 @@ impl RealWebGpu {
             }
         }
 
-        let required_limits = adapter.limits();
+        let mut required_limits = adapter.limits();
+        // The guest ABI has no import for setting immediate data.
+        required_limits.max_immediate_size = 0;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("WeldRuntime WebGPU Device"),
             required_features,
@@ -118,22 +136,43 @@ impl RealWebGpu {
         device.on_uncaptured_error(Arc::new(|err| {
             eprintln!("[wgpu:ERROR] {err}");
         }));
+        let device_lost = Arc::new(AtomicBool::new(false));
+        device.set_device_lost_callback({
+            let device_lost = device_lost.clone();
+            move |reason, message| {
+                device_lost.store(true, Ordering::Release);
+                if reason != wgpu::DeviceLostReason::Destroyed {
+                    eprintln!("[wgpu] Device lost ({reason:?}): {message}");
+                }
+            }
+        });
 
         let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| *f == wgpu::TextureFormat::Bgra8Unorm)
-            .or_else(|| {
-                caps.formats
-                    .iter()
-                    .copied()
-                    .find(|f| *f == wgpu::TextureFormat::Rgba8Unorm)
-            })
-            .unwrap_or(caps.formats[0]);
-
-        let preferred_format_id = texture_format_to_id(format).unwrap_or(27);
+        let requested = match present_mode {
+            None | Some(PresentMode::Fifo) => wgpu::PresentMode::Fifo,
+            Some(PresentMode::FifoRelaxed) => wgpu::PresentMode::FifoRelaxed,
+            Some(PresentMode::Immediate) => wgpu::PresentMode::Immediate,
+            Some(PresentMode::Mailbox) => wgpu::PresentMode::Mailbox,
+        };
+        let present_mode = if caps.present_modes.contains(&requested) {
+            requested
+        } else {
+            eprintln!("[wgpu] Present mode {requested:?} is unavailable, using Fifo");
+            wgpu::PresentMode::Fifo
+        };
+        if verbose {
+            eprintln!("[wgpu] Supported present modes: {:?}", caps.present_modes);
+        }
+        let format = [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ]
+        .into_iter()
+        .find(|f| caps.formats.contains(f))
+        .ok_or_else(|| anyhow::anyhow!("surface exposes no compatible WebGPU color format"))?;
+        let preferred_format_id = texture_format_to_id(format).expect("known surface format");
         let supports_copy_dst = caps.usages.contains(wgpu::TextureUsages::COPY_DST);
         let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
         if supports_copy_dst {
@@ -151,20 +190,22 @@ impl RealWebGpu {
             color_space: wgpu::SurfaceColorSpace::Auto,
             width,
             height,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
+        let blitter = wgpu::util::TextureBlitter::new(&device, format);
 
         println!(
-            "[wgpu] Surface configured {}x{}, format={:?} (id={}), copy_dst={}",
+            "[wgpu] Surface configured {}x{}, format={:?} (id={}), copy_dst={}, present_mode={present_mode:?}",
             width, height, format, preferred_format_id, supports_copy_dst
         );
 
         Ok(Self {
             device: Arc::new(device),
+            device_lost,
             queue: Arc::new(queue),
             adapter_vendor: format!("0x{:04x}", info.vendor),
             adapter_renderer: info.name,
@@ -172,9 +213,12 @@ impl RealWebGpu {
                 surface,
                 config,
                 preferred_format_id,
-                supports_copy_dst,
+                blitter,
+                blit_source: None,
+                pending_frame: None,
             }),
             device_queue_ids: Mutex::new(None),
+            timings: verbose.then(Mutex::default),
             buffers: Mutex::new(HashMap::new()),
             shaders: Mutex::new(HashMap::new()),
             textures: Mutex::new(HashMap::new()),
@@ -195,6 +239,14 @@ impl RealWebGpu {
 }
 
 impl WebGpuBackend for RealWebGpu {
+    fn take_timings(&self) -> GpuTimings {
+        self.timings
+            .as_ref()
+            .map_or_else(GpuTimings::default, |timings| {
+                std::mem::take(&mut *timings.lock().unwrap())
+            })
+    }
+
     fn adapter_names(&self) -> (String, String) {
         (self.adapter_vendor.clone(), self.adapter_renderer.clone())
     }
@@ -221,15 +273,17 @@ impl WebGpuBackend for RealWebGpu {
             5 => f.contains(wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D),
             6 => f.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2),
             7 => f.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
+            8 => f.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D),
             9 => f.contains(wgpu::Features::TIMESTAMP_QUERY),
             10 => f.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),
             11 => f.contains(wgpu::Features::SHADER_F16),
             12 => f.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE),
             13 => f.contains(wgpu::Features::BGRA8UNORM_STORAGE),
             14 => f.contains(wgpu::Features::FLOAT32_FILTERABLE),
+            15 => f.contains(wgpu::Features::FLOAT32_BLENDABLE),
             16 => f.contains(wgpu::Features::CLIP_DISTANCES),
             17 => f.contains(wgpu::Features::DUAL_SOURCE_BLENDING),
-            19 | 327692 => f.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+            327692 => f.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
             _ => false,
         };
         i32::from(has)
@@ -237,7 +291,6 @@ impl WebGpuBackend for RealWebGpu {
 
     fn fill_limits(&self, mem: &SharedMem, r: i32) -> wasmtime::Result<()> {
         let lim = self.device.limits();
-        fill_default_wgpu_limits(mem, r)?;
         mem.write_u32(r + 4, lim.max_texture_dimension_1d)?;
         mem.write_u32(r + 8, lim.max_texture_dimension_2d)?;
         mem.write_u32(r + 12, lim.max_texture_dimension_3d)?;
@@ -269,11 +322,23 @@ impl WebGpuBackend for RealWebGpu {
         mem.write_u32(r + 136, lim.max_compute_workgroup_size_y)?;
         mem.write_u32(r + 140, lim.max_compute_workgroup_size_z)?;
         mem.write_u32(r + 144, lim.max_compute_workgroups_per_dimension)?;
+        mem.write_u32(r + 148, lim.max_immediate_size)?;
+        let next = mem.read_i32(r)?;
+        if next != 0 {
+            mem.write_u32(next + 8, lim.max_storage_buffers_per_shader_stage)?;
+            mem.write_u32(next + 12, lim.max_storage_textures_per_shader_stage)?;
+            mem.write_u32(next + 16, lim.max_storage_buffers_per_shader_stage)?;
+            mem.write_u32(next + 20, lim.max_storage_textures_per_shader_stage)?;
+        }
         Ok(())
     }
 
     fn device_destroy(&self) {
         self.device.destroy();
+    }
+
+    fn device_is_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
     }
 
     fn create_buffer(
@@ -303,15 +368,21 @@ impl WebGpuBackend for RealWebGpu {
                     usage,
                     mapped_ptr,
                 },
-                map_mode: if mapped { Some(wgpu::MapMode::Write) } else { None },
-                mapped_range: if mapped { Some((0, size)) } else { None },
+                mapping: mapped.then_some(BufferMapping::Write {
+                    start: 0,
+                    end: size,
+                }),
             },
         );
         Ok(true)
     }
 
     fn get_buffer(&self, id: i32) -> Option<WgpuBufferMeta> {
-        self.buffers.lock().unwrap().get(&id).map(|b| b.meta.clone())
+        self.buffers
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|b| b.meta.clone())
     }
 
     fn set_buffer_mapped_ptr(&self, id: i32, ptr: i32) {
@@ -335,11 +406,16 @@ impl WebGpuBackend for RealWebGpu {
             wgpu::MapMode::Write
         };
 
-        let (buffer, start, end) = {
+        let status = Arc::new(Mutex::new(None));
+        let started;
+        let (start, end) = {
             let mut map = self.buffers.lock().unwrap();
             let Some(entry) = map.get_mut(&buf_id) else {
                 return Ok(3);
             };
+            if entry.mapping.is_some() {
+                return Ok(3);
+            }
             let buf_size = entry.meta.size;
             let start = offset as u32 as u64;
             let len = if size < 0 {
@@ -348,33 +424,76 @@ impl WebGpuBackend for RealWebGpu {
                 size as u32 as u64
             };
             let end = (start + len).min(buf_size);
-            entry.map_mode = Some(map_mode);
-            entry.mapped_range = Some((start, end));
+            if start >= end {
+                return Ok(3);
+            }
             if mapped_ptr != 0 {
                 entry.meta.mapped_ptr = mapped_ptr;
             }
-            (entry.buffer.clone(), start, end)
+            started = self.timings.as_ref().map(|_| Instant::now());
+            entry.mapping = Some(BufferMapping::Pending(status.clone()));
+            let status_cb = status.clone();
+            entry
+                .buffer
+                .slice(start..end)
+                .map_async(map_mode, move |res| {
+                    *status_cb.lock().unwrap() = Some(res.is_ok());
+                });
+            (start, end)
         };
 
-        let status = Arc::new(Mutex::new(None));
-        let status_cb = status.clone();
-        buffer.slice(start..end).map_async(map_mode, move |res| {
-            *status_cb.lock().unwrap() = Some(res.is_ok());
-        });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-
-        let ok = status.lock().unwrap().unwrap_or(false);
-        if !ok {
-            return Ok(3);
-        }
-
-        if map_mode == wgpu::MapMode::Read && mapped_ptr != 0 && end > start {
-            if let Ok(view) = buffer.slice(start..end).get_mapped_range() {
-                mem.write_bytes(mapped_ptr.wrapping_add(start as i32), &view)?;
+        // An idle or already finished buffer can be mapped while unrelated
+        // work is still in the queue.
+        let pending = status.lock().unwrap().is_none();
+        if pending {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            let pending = status.lock().unwrap().is_none();
+            if pending {
+                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
             }
         }
 
-        Ok(1)
+        if let Some((timings, started)) = self.timings.as_ref().zip(started) {
+            timings.lock().unwrap().buffer_map.record(started.elapsed());
+        }
+        let mut map = self.buffers.lock().unwrap();
+        let Some(entry) = map.get_mut(&buf_id) else {
+            return Ok(4);
+        };
+        if !matches!(&entry.mapping, Some(BufferMapping::Pending(active)) if Arc::ptr_eq(active, &status))
+        {
+            return Ok(4);
+        }
+        let mapped = *status.lock().unwrap();
+        if mapped != Some(true) {
+            if mapped.is_none() {
+                entry.buffer.unmap();
+            }
+            entry.mapping = None;
+            return Ok(3);
+        }
+
+        if map_mode == wgpu::MapMode::Write {
+            entry.mapping = Some(BufferMapping::Write { start, end });
+            return Ok(1);
+        }
+
+        // The guest reads its copy in WASM memory. Release the native mapping
+        // before reporting completion so the GPU can use the buffer again.
+        let snapshot = match entry.buffer.slice(start..end).get_mapped_range() {
+            Ok(view) if entry.meta.mapped_ptr != 0 => mem
+                .write_bytes(entry.meta.mapped_ptr.wrapping_add(start as i32), &view)
+                .map(|()| true),
+            _ => Ok(false),
+        };
+        entry.buffer.unmap();
+        entry.mapping = None;
+        if snapshot? {
+            entry.mapping = Some(BufferMapping::ReadSnapshot);
+            Ok(1)
+        } else {
+            Ok(3)
+        }
     }
 
     fn unmap_buffer(&self, mem: &SharedMem, id: i32) -> wasmtime::Result<i32> {
@@ -383,24 +502,35 @@ impl WebGpuBackend for RealWebGpu {
             return Ok(0);
         };
         let ptr = entry.meta.mapped_ptr;
-        entry.meta.mapped_ptr = 0;
-        let was_write = entry.map_mode == Some(wgpu::MapMode::Write);
-        let range = entry.mapped_range.take().unwrap_or((0, entry.meta.size));
-        entry.map_mode = None;
-
-        if was_write && ptr != 0 && range.1 > range.0 {
-            let len = (range.1 - range.0) as usize;
-            let bytes = mem.read_bytes(ptr.wrapping_add(range.0 as i32), len)?;
-            if let Ok(mut view) = entry.buffer.slice(range.0..range.1).get_mapped_range_mut() {
-                let n = view.len().min(bytes.len());
-                view.slice(..n).copy_from_slice(&bytes[..n]);
+        match entry.mapping.take() {
+            Some(BufferMapping::Write { start, end }) => {
+                let bytes = if ptr != 0 && end > start {
+                    mem.read_bytes(ptr.wrapping_add(start as i32), (end - start) as usize)
+                } else {
+                    Ok(Vec::new())
+                };
+                if let Ok(bytes) = &bytes
+                    && !bytes.is_empty()
+                    && let Ok(mut view) = entry.buffer.slice(start..end).get_mapped_range_mut()
+                {
+                    let n = view.len().min(bytes.len());
+                    view.slice(..n).copy_from_slice(&bytes[..n]);
+                }
+                entry.buffer.unmap();
+                bytes?;
             }
+            Some(BufferMapping::Pending(_)) => entry.buffer.unmap(),
+            Some(BufferMapping::ReadSnapshot) | None => {}
         }
-        entry.buffer.unmap();
-        Ok(ptr)
+        Ok(std::mem::take(&mut entry.meta.mapped_ptr))
     }
 
-    fn create_shader_module(&self, mem: &SharedMem, id: i32, desc_ptr: i32) -> wasmtime::Result<()> {
+    fn create_shader_module(
+        &self,
+        mem: &SharedMem,
+        id: i32,
+        desc_ptr: i32,
+    ) -> wasmtime::Result<()> {
         let next = mem.read_i32(desc_ptr)?;
         let label = read_opt_string_view(mem, desc_ptr + 4)?;
         let mut code = String::new();
@@ -410,11 +540,12 @@ impl WebGpuBackend for RealWebGpu {
                 code = read_string_view(mem, next + 8)?;
             }
         }
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: label.as_deref(),
-            source: wgpu::ShaderSource::Wgsl(code.into()),
-        });
-        println!("[wgpu] create_shader_module id={id} label={label:?}");
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: label.as_deref(),
+                source: wgpu::ShaderSource::Wgsl(code.into()),
+            });
         self.shaders.lock().unwrap().insert(id, module);
         Ok(())
     }
@@ -423,9 +554,7 @@ impl WebGpuBackend for RealWebGpu {
         let label = read_opt_string_view(mem, desc_ptr + 4)?;
         let usage_bits = mem.read_u32(desc_ptr + 16)?;
         let dim_id = mem.read_i32(desc_ptr + 24)?;
-        let width = mem.read_u32(desc_ptr + 28)?.max(1);
-        let height = mem.read_u32(desc_ptr + 32)?.max(1);
-        let depth_or_layers = mem.read_u32(desc_ptr + 36)?.max(1);
+        let size = read_extent3d(mem, desc_ptr + 28)?;
         let format_id = mem.read_u32(desc_ptr + 40)?;
         let mip_level_count = mem.read_u32(desc_ptr + 44)?.max(1);
         let sample_count = mem.read_u32(desc_ptr + 48)?.max(1);
@@ -436,13 +565,11 @@ impl WebGpuBackend for RealWebGpu {
         if view_fmt_count > 0 && view_fmt_ptr != 0 {
             for i in 0..view_fmt_count {
                 let fid = mem.read_u32(view_fmt_ptr + (i as i32 * 4))?;
-                if let Some(f) = id_to_texture_format(fid) {
-                    view_formats.push(f);
-                }
+                view_formats.push(required_texture_format(fid)?);
             }
         }
 
-        let format = id_to_texture_format(format_id).unwrap_or(wgpu::TextureFormat::Rgba8Unorm);
+        let format = required_texture_format(format_id)?;
         let dimension = match dim_id {
             1 => wgpu::TextureDimension::D1,
             3 => wgpu::TextureDimension::D3,
@@ -452,11 +579,7 @@ impl WebGpuBackend for RealWebGpu {
 
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: label.as_deref(),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: depth_or_layers,
-            },
+            size,
             mip_level_count,
             sample_count,
             dimension,
@@ -470,20 +593,21 @@ impl WebGpuBackend for RealWebGpu {
             TextureEntry {
                 texture,
                 meta: WgpuTextureMeta {
-                    depth_or_layers: depth_or_layers as i32,
+                    depth_or_layers: size.depth_or_array_layers as i32,
                     dimension: dim_id,
                     usage: usage_bits as u64,
                 },
-                width,
-                height,
-                format,
             },
         );
         Ok(())
     }
 
     fn get_texture(&self, id: i32) -> Option<WgpuTextureMeta> {
-        self.textures.lock().unwrap().get(&id).map(|t| t.meta.clone())
+        self.textures
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|t| t.meta.clone())
     }
 
     fn create_texture_view(
@@ -503,7 +627,10 @@ impl WebGpuBackend for RealWebGpu {
 
         let view = if desc_ptr != 0 {
             let label = read_opt_string_view(mem, desc_ptr + 4)?;
-            let format = id_to_texture_format(mem.read_u32(desc_ptr + 12)?);
+            let format = match mem.read_u32(desc_ptr + 12)? {
+                0 => None,
+                id => Some(required_texture_format(id)?),
+            };
             let dimension = id_to_texture_view_dim(mem.read_u32(desc_ptr + 16)?);
             let base_mip_level = mem.read_u32(desc_ptr + 20)?;
             let mip_raw = mem.read_u32(desc_ptr + 24)?;
@@ -523,9 +650,9 @@ impl WebGpuBackend for RealWebGpu {
                 usage,
                 aspect,
                 base_mip_level,
-                mip_level_count: (mip_raw != u32::MAX && mip_raw != 0).then_some(mip_raw),
+                mip_level_count: (mip_raw != u32::MAX).then_some(mip_raw),
                 base_array_layer,
-                array_layer_count: (arr_raw != u32::MAX && arr_raw != 0).then_some(arr_raw),
+                array_layer_count: (arr_raw != u32::MAX).then_some(arr_raw),
             })
         } else {
             tex.create_view(&wgpu::TextureViewDescriptor::default())
@@ -564,7 +691,8 @@ impl WebGpuBackend for RealWebGpu {
             });
             sampler
         } else {
-            self.device.create_sampler(&wgpu::SamplerDescriptor::default())
+            self.device
+                .create_sampler(&wgpu::SamplerDescriptor::default())
         };
         self.samplers.lock().unwrap().insert(id, desc);
         Ok(())
@@ -634,8 +762,7 @@ impl WebGpuBackend for RealWebGpu {
                     3 => wgpu::StorageTextureAccess::ReadOnly,
                     _ => wgpu::StorageTextureAccess::ReadWrite,
                 };
-                let format = id_to_texture_format(mem.read_u32(p + 72 + 8)?)
-                    .unwrap_or(wgpu::TextureFormat::Rgba8Unorm);
+                let format = required_texture_format(mem.read_u32(p + 72 + 8)?)?;
                 let view_dimension = id_to_texture_view_dim(mem.read_u32(p + 72 + 12)?)
                     .unwrap_or(wgpu::TextureViewDimension::D2);
                 wgpu::BindingType::StorageTexture {
@@ -655,10 +782,12 @@ impl WebGpuBackend for RealWebGpu {
             });
         }
 
-        let bgl = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: label.as_deref(),
-            entries: &entries,
-        });
+        let bgl = self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: label.as_deref(),
+                entries: &entries,
+            });
         self.bind_group_layouts.lock().unwrap().insert(id, bgl);
         Ok(())
     }
@@ -684,11 +813,13 @@ impl WebGpuBackend for RealWebGpu {
 
         let refs: Vec<Option<&wgpu::BindGroupLayout>> =
             owned_bgls.iter().map(|b| b.as_ref()).collect();
-        let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: label.as_deref(),
-            bind_group_layouts: &refs,
-            immediate_size,
-        });
+        let pl = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: label.as_deref(),
+                bind_group_layouts: &refs,
+                immediate_size,
+            });
         self.pipeline_layouts.lock().unwrap().insert(id, pl);
         Ok(())
     }
@@ -699,7 +830,12 @@ impl WebGpuBackend for RealWebGpu {
         let count = mem.read_u32(desc_ptr + 16)?;
         let entries_ptr = mem.read_i32(desc_ptr + 20)?;
 
-        let layout = self.bind_group_layouts.lock().unwrap().get(&layout_id).cloned();
+        let layout = self
+            .bind_group_layouts
+            .lock()
+            .unwrap()
+            .get(&layout_id)
+            .cloned();
         let Some(layout) = layout else {
             return Ok(());
         };
@@ -814,7 +950,11 @@ impl WebGpuBackend for RealWebGpu {
         let label = read_opt_string_view(mem, desc_ptr + 4)?;
         let layout_id = mem.read_i32(desc_ptr + 12)?;
         let layout = if layout_id != 0 {
-            self.pipeline_layouts.lock().unwrap().get(&layout_id).cloned()
+            self.pipeline_layouts
+                .lock()
+                .unwrap()
+                .get(&layout_id)
+                .cloned()
         } else {
             None
         };
@@ -852,8 +992,10 @@ impl WebGpuBackend for RealWebGpu {
             let mut attrs = Vec::with_capacity(attr_cnt as usize);
             for j in 0..attr_cnt {
                 let ap = attr_ptr + (j as i32 * 24);
-                let format = id_to_vertex_format(mem.read_u32(ap + 4)?)
-                    .unwrap_or(wgpu::VertexFormat::Float32x4);
+                let id = mem.read_u32(ap + 4)?;
+                let format = id_to_vertex_format(id).ok_or_else(|| {
+                    wasmtime::format_err!("unsupported WebGPU vertex format {id}")
+                })?;
                 let offset = mem.read_u64(ap + 8)?;
                 let shader_location = mem.read_u32(ap + 16)?;
                 attrs.push(wgpu::VertexAttribute {
@@ -901,32 +1043,9 @@ impl WebGpuBackend for RealWebGpu {
 
         // DepthStencil at desc_ptr + 72
         let ds_ptr = mem.read_i32(desc_ptr + 72)?;
-        let depth_stencil = if ds_ptr != 0 {
-            let format = id_to_texture_format(mem.read_u32(ds_ptr + 4)?)
-                .unwrap_or(wgpu::TextureFormat::Depth24PlusStencil8);
-            let depth_write_enabled = Some(mem.read_u32(ds_ptr + 8)? != 0);
-            let depth_compare = id_to_compare_opt(mem.read_u32(ds_ptr + 12)?);
-            let stencil = wgpu::StencilState {
-                front: read_stencil_face(mem, ds_ptr + 16)?,
-                back: read_stencil_face(mem, ds_ptr + 32)?,
-                read_mask: mem.read_u32(ds_ptr + 48)?,
-                write_mask: mem.read_u32(ds_ptr + 52)?,
-            };
-            let bias = wgpu::DepthBiasState {
-                constant: mem.read_i32(ds_ptr + 56)?,
-                slope_scale: mem.read_f32(ds_ptr + 60)?,
-                clamp: mem.read_f32(ds_ptr + 64)?,
-            };
-            Some(wgpu::DepthStencilState {
-                format,
-                depth_write_enabled,
-                depth_compare,
-                stencil,
-                bias,
-            })
-        } else {
-            None
-        };
+        let depth_stencil = (ds_ptr != 0)
+            .then(|| read_depth_stencil_state(mem, ds_ptr))
+            .transpose()?;
 
         // Multisample at desc_ptr + 76
         let ms_ptr = desc_ptr + 76;
@@ -953,8 +1072,9 @@ impl WebGpuBackend for RealWebGpu {
             let target_ptr = mem.read_i32(fs_ptr + 28)?;
             for i in 0..target_cnt {
                 let tp = target_ptr + (i as i32 * 24);
-                let fmt_opt = id_to_texture_format(mem.read_u32(tp + 4)?);
-                if let Some(format) = fmt_opt {
+                let format_id = mem.read_u32(tp + 4)?;
+                if format_id != 0 {
+                    let format = required_texture_format(format_id)?;
                     let blend_ptr = mem.read_i32(tp + 8)?;
                     let blend = if blend_ptr != 0 {
                         Some(wgpu::BlendState {
@@ -996,25 +1116,27 @@ impl WebGpuBackend for RealWebGpu {
             targets: &fs_targets,
         });
 
-        let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: label.as_deref(),
-            layout: layout.as_ref(),
-            vertex: wgpu::VertexState {
-                module: &vs_mod,
-                entry_point: vs_entry.as_deref(),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &vs_const_refs,
-                    ..Default::default()
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: label.as_deref(),
+                layout: layout.as_ref(),
+                vertex: wgpu::VertexState {
+                    module: &vs_mod,
+                    entry_point: vs_entry.as_deref(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &vs_const_refs,
+                        ..Default::default()
+                    },
+                    buffers: &vb_layouts,
                 },
-                buffers: &vb_layouts,
-            },
-            primitive,
-            depth_stencil,
-            multisample,
-            fragment,
-            multiview_mask: None,
-            cache: None,
-        });
+                primitive,
+                depth_stencil,
+                multisample,
+                fragment,
+                multiview_mask: None,
+                cache: None,
+            });
         self.render_pipelines.lock().unwrap().insert(id, pipeline);
         Ok(())
     }
@@ -1028,7 +1150,11 @@ impl WebGpuBackend for RealWebGpu {
         let label = read_opt_string_view(mem, desc_ptr + 4)?;
         let layout_id = mem.read_i32(desc_ptr + 12)?;
         let layout = if layout_id != 0 {
-            self.pipeline_layouts.lock().unwrap().get(&layout_id).cloned()
+            self.pipeline_layouts
+                .lock()
+                .unwrap()
+                .get(&layout_id)
+                .cloned()
         } else {
             None
         };
@@ -1038,24 +1164,27 @@ impl WebGpuBackend for RealWebGpu {
         let const_cnt = mem.read_u32(cs_ptr + 16)?;
         let const_ptr = mem.read_i32(cs_ptr + 20)?;
         let constants = read_pipeline_constants(mem, const_cnt, const_ptr)?;
-        let const_refs: Vec<(&str, f64)> = constants.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        let const_refs: Vec<(&str, f64)> =
+            constants.iter().map(|(k, v)| (k.as_str(), *v)).collect();
 
         let module = self.shaders.lock().unwrap().get(&mod_id).cloned();
         let Some(module) = module else {
             return Ok(());
         };
 
-        let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: label.as_deref(),
-            layout: layout.as_ref(),
-            module: &module,
-            entry_point: entry_point.as_deref(),
-            compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &const_refs,
-                ..Default::default()
-            },
-            cache: None,
-        });
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: label.as_deref(),
+                layout: layout.as_ref(),
+                module: &module,
+                entry_point: entry_point.as_deref(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &const_refs,
+                    ..Default::default()
+                },
+                cache: None,
+            });
         self.compute_pipelines.lock().unwrap().insert(id, pipeline);
         Ok(())
     }
@@ -1077,7 +1206,12 @@ impl WebGpuBackend for RealWebGpu {
         Ok(())
     }
 
-    fn surface_configure(&self, mem: &SharedMem, _surf_id: i32, cfg_ptr: i32) -> wasmtime::Result<()> {
+    fn surface_configure(
+        &self,
+        mem: &SharedMem,
+        _surf_id: i32,
+        cfg_ptr: i32,
+    ) -> wasmtime::Result<()> {
         let width = mem.read_u32(cfg_ptr + 24)?;
         let height = mem.read_u32(cfg_ptr + 28)?;
         let mut st = self.surface_state.lock().unwrap();
@@ -1102,9 +1236,11 @@ impl WebGpuBackend for RealWebGpu {
         } else {
             None
         };
-        let enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: label.as_deref(),
-        });
+        let enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: label.as_deref(),
+            });
         self.command_encoders.lock().unwrap().insert(id, enc);
         Ok(())
     }
@@ -1266,21 +1402,23 @@ impl WebGpuBackend for RealWebGpu {
             })
             .collect();
 
-        let depth_stencil_attachment = owned_ds.as_ref().map(|ds| {
-            wgpu::RenderPassDepthStencilAttachment {
-                view: &ds.view,
-                depth_ops: ds.depth_ops,
-                stencil_ops: ds.stencil_ops,
-            }
-        });
+        let depth_stencil_attachment =
+            owned_ds
+                .as_ref()
+                .map(|ds| wgpu::RenderPassDepthStencilAttachment {
+                    view: &ds.view,
+                    depth_ops: ds.depth_ops,
+                    stencil_ops: ds.stencil_ops,
+                });
 
-        let timestamp_writes = ts_owned.as_ref().map(|(qs, beg, end)| {
-            wgpu::RenderPassTimestampWrites {
-                query_set: qs,
-                beginning_of_pass_write_index: (*beg != u32::MAX).then_some(*beg),
-                end_of_pass_write_index: (*end != u32::MAX).then_some(*end),
-            }
-        });
+        let timestamp_writes =
+            ts_owned
+                .as_ref()
+                .map(|(qs, beg, end)| wgpu::RenderPassTimestampWrites {
+                    query_set: qs,
+                    beginning_of_pass_write_index: (*beg != u32::MAX).then_some(*beg),
+                    end_of_pass_write_index: (*end != u32::MAX).then_some(*end),
+                });
 
         let mut enc_map = self.command_encoders.lock().unwrap();
         let Some(enc) = enc_map.get_mut(&enc_id) else {
@@ -1332,13 +1470,14 @@ impl WebGpuBackend for RealWebGpu {
         } else {
             None
         };
-        let timestamp_writes = ts_owned.as_ref().map(|(qs, beg, end)| {
-            wgpu::ComputePassTimestampWrites {
-                query_set: qs,
-                beginning_of_pass_write_index: (*beg != u32::MAX).then_some(*beg),
-                end_of_pass_write_index: (*end != u32::MAX).then_some(*end),
-            }
-        });
+        let timestamp_writes =
+            ts_owned
+                .as_ref()
+                .map(|(qs, beg, end)| wgpu::ComputePassTimestampWrites {
+                    query_set: qs,
+                    beginning_of_pass_write_index: (*beg != u32::MAX).then_some(*beg),
+                    end_of_pass_write_index: (*end != u32::MAX).then_some(*end),
+                });
 
         let mut enc_map = self.command_encoders.lock().unwrap();
         let Some(enc) = enc_map.get_mut(&enc_id) else {
@@ -1448,8 +1587,18 @@ impl WebGpuBackend for RealWebGpu {
         let dst_buf_id = mem.read_i32(dst_ptr + 16)?;
         let extent = read_extent3d(mem, ext_ptr)?;
 
-        let tex = self.textures.lock().unwrap().get(&src_tex_id).map(|t| t.texture.clone());
-        let buf = self.buffers.lock().unwrap().get(&dst_buf_id).map(|b| b.buffer.clone());
+        let tex = self
+            .textures
+            .lock()
+            .unwrap()
+            .get(&src_tex_id)
+            .map(|t| t.texture.clone());
+        let buf = self
+            .buffers
+            .lock()
+            .unwrap()
+            .get(&dst_buf_id)
+            .map(|b| b.buffer.clone());
         let (Some(tex), Some(buf)) = (tex, buf) else {
             return Ok(());
         };
@@ -1481,7 +1630,12 @@ impl WebGpuBackend for RealWebGpu {
         dst_off: u64,
     ) {
         let qs = self.query_sets.lock().unwrap().get(&qs_id).cloned();
-        let buf = self.buffers.lock().unwrap().get(&dst_buf).map(|b| b.buffer.clone());
+        let buf = self
+            .buffers
+            .lock()
+            .unwrap()
+            .get(&dst_buf)
+            .map(|b| b.buffer.clone());
         let (Some(qs), Some(buf)) = (qs, buf) else {
             return;
         };
@@ -1511,7 +1665,8 @@ impl WebGpuBackend for RealWebGpu {
 
     fn compute_pass_set_pipeline(&self, pass_id: i32, pl_id: i32) {
         let pl = self.compute_pipelines.lock().unwrap().get(&pl_id).cloned();
-        if let (Some(pass), Some(pl)) = (self.compute_passes.lock().unwrap().get_mut(&pass_id), pl) {
+        if let (Some(pass), Some(pl)) = (self.compute_passes.lock().unwrap().get_mut(&pass_id), pl)
+        {
             pass.set_pipeline(&pl);
         }
     }
@@ -1600,7 +1755,12 @@ impl WebGpuBackend for RealWebGpu {
         off: u64,
         size: i64,
     ) {
-        let buf = self.buffers.lock().unwrap().get(&buf_id).map(|b| b.buffer.clone());
+        let buf = self
+            .buffers
+            .lock()
+            .unwrap()
+            .get(&buf_id)
+            .map(|b| b.buffer.clone());
         if let Some(pass) = self.render_passes.lock().unwrap().get_mut(&pass_id) {
             if let Some(ref b) = buf {
                 if size < 0 {
@@ -1620,12 +1780,19 @@ impl WebGpuBackend for RealWebGpu {
         off: u64,
         size: i64,
     ) {
-        let buf = self.buffers.lock().unwrap().get(&buf_id).map(|b| b.buffer.clone());
+        let buf = self
+            .buffers
+            .lock()
+            .unwrap()
+            .get(&buf_id)
+            .map(|b| b.buffer.clone());
         let format = match fmt {
             1 => wgpu::IndexFormat::Uint16,
             _ => wgpu::IndexFormat::Uint32,
         };
-        if let (Some(pass), Some(ref b)) = (self.render_passes.lock().unwrap().get_mut(&pass_id), buf) {
+        if let (Some(pass), Some(ref b)) =
+            (self.render_passes.lock().unwrap().get_mut(&pass_id), buf)
+        {
             if size < 0 {
                 pass.set_index_buffer(b.slice(off..), format);
             } else {
@@ -1722,6 +1889,8 @@ impl WebGpuBackend for RealWebGpu {
             }
         }
         if !cmds.is_empty() {
+            // Surface reconfiguration waits on the queue and must not race a submission.
+            let _surface = self.surface_state.lock().unwrap();
             self.queue.submit(cmds);
         }
         Ok(())
@@ -1739,7 +1908,12 @@ impl WebGpuBackend for RealWebGpu {
         if size == 0 {
             return Ok(());
         }
-        let buf = self.buffers.lock().unwrap().get(&buf_id).map(|b| b.buffer.clone());
+        let buf = self
+            .buffers
+            .lock()
+            .unwrap()
+            .get(&buf_id)
+            .map(|b| b.buffer.clone());
         let Some(buf) = buf else {
             return Ok(());
         };
@@ -1766,7 +1940,12 @@ impl WebGpuBackend for RealWebGpu {
         let layout = read_texel_copy_buffer_layout(mem, layout_ptr)?;
         let extent = read_extent3d(mem, ext_ptr)?;
 
-        let tex = self.textures.lock().unwrap().get(&dst_tex_id).map(|t| t.texture.clone());
+        let tex = self
+            .textures
+            .lock()
+            .unwrap()
+            .get(&dst_tex_id)
+            .map(|t| t.texture.clone());
         let Some(tex) = tex else {
             return Ok(());
         };
@@ -1785,81 +1964,30 @@ impl WebGpuBackend for RealWebGpu {
         Ok(())
     }
 
-    fn present_browser_frame(&self, _dev_id: i32, tex_id: i32, cmd_buf_id: i32) {
-        let src_tex = self.textures.lock().unwrap().get(&tex_id).map(|t| {
-            (t.texture.clone(), t.width, t.height, t.format)
-        });
+    fn present_browser_frame(&self, _dev_id: i32, tex_id: i32, cmd_buf_id: i32, defer: bool) {
+        let src = self
+            .textures
+            .lock()
+            .unwrap()
+            .get(&tex_id)
+            .map(|t| t.texture.clone());
         let frame_cmd = self.command_buffers.lock().unwrap().remove(&cmd_buf_id);
-
-        let st = self.surface_state.lock().unwrap();
-        let surf_w = st.config.width;
-        let surf_h = st.config.height;
-
-        let frame = match st.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                st.surface.configure(&self.device, &st.config);
-                match st.surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(f)
-                    | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-                    other => {
-                        eprintln!(
-                            "[wgpu] get_current_texture failed after reconfigure: {other:?}"
-                        );
-                        if let Some(cmd) = frame_cmd {
-                            self.queue.submit([cmd]);
-                        }
-                        return;
-                    }
-                }
-            }
-            other => {
-                eprintln!("[wgpu] get_current_texture skipped: {other:?}");
-                if let Some(cmd) = frame_cmd {
-                    self.queue.submit([cmd]);
-                }
-                return;
-            }
-        };
-
-        let mut copy_cmds = Vec::new();
-        if let Some(cmd) = frame_cmd {
-            copy_cmds.push(cmd);
+        let mut st = self.surface_state.lock().unwrap();
+        if defer {
+            self.queue.submit(frame_cmd);
+            st.pending_frame = src;
+        } else if let Some(src) = src {
+            self.present_surface(&mut st, src, frame_cmd);
+        } else {
+            self.queue.submit(frame_cmd);
         }
+    }
 
-        if let Some((src, tw, th, t_fmt)) = src_tex {
-            if st.supports_copy_dst && t_fmt == st.config.format {
-                let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("presentBrowserFrame copy"),
-                });
-                enc.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &src,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &frame.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: tw.min(surf_w),
-                        height: th.min(surf_h),
-                        depth_or_array_layers: 1,
-                    },
-                );
-                copy_cmds.push(enc.finish());
-            }
+    fn swap_frame(&self) {
+        let mut st = self.surface_state.lock().unwrap();
+        if let Some(src) = st.pending_frame.take() {
+            self.present_surface(&mut st, src, None);
         }
-
-        if !copy_cmds.is_empty() {
-            self.queue.submit(copy_cmds);
-        }
-        self.queue.present(frame);
     }
 
     fn resize_surface(&self, width: u32, height: u32) {
@@ -1890,6 +2018,123 @@ impl WebGpuBackend for RealWebGpu {
         self.compute_passes.lock().unwrap().remove(&id);
         self.command_encoders.lock().unwrap().remove(&id);
         self.command_buffers.lock().unwrap().remove(&id);
+    }
+}
+
+impl RealWebGpu {
+    fn present_surface(
+        &self,
+        st: &mut SurfaceState,
+        src: wgpu::Texture,
+        frame_cmd: Option<wgpu::CommandBuffer>,
+    ) {
+        let started = self.timings.as_ref().map(|_| Instant::now());
+        let frame = match st.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                st.surface.configure(&self.device, &st.config);
+                match st.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(f)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+                    other => {
+                        eprintln!("[wgpu] get_current_texture failed after reconfigure: {other:?}");
+                        if let Some(cmd) = frame_cmd {
+                            self.queue.submit([cmd]);
+                        }
+                        return;
+                    }
+                }
+            }
+            other => {
+                eprintln!("[wgpu] get_current_texture skipped: {other:?}");
+                if let Some(cmd) = frame_cmd {
+                    self.queue.submit([cmd]);
+                }
+                return;
+            }
+        };
+        let acquire_elapsed = started.map(|start| start.elapsed());
+
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("presentBrowserFrame"),
+            });
+        let copy_src = src.usage().contains(wgpu::TextureUsages::COPY_SRC);
+        if src.sample_count() == 1
+            && src.dimension() == wgpu::TextureDimension::D2
+            && copy_src
+            && st.config.usage.contains(wgpu::TextureUsages::COPY_DST)
+            && src.format().remove_srgb_suffix() == st.config.format.remove_srgb_suffix()
+            && src.width() == st.config.width
+            && src.height() == st.config.height
+        {
+            enc.copy_texture_to_texture(
+                src.as_image_copy(),
+                frame.texture.as_image_copy(),
+                frame.texture.size(),
+            );
+        } else if src.sample_count() == 1
+            && src.dimension() == wgpu::TextureDimension::D2
+            && matches!(
+                src.format().sample_type(None, Some(self.device.features())),
+                Some(wgpu::TextureSampleType::Float { .. })
+            )
+        {
+            let size = wgpu::Extent3d {
+                depth_or_array_layers: 1,
+                ..src.size()
+            };
+            let sampled = if src.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING) {
+                &src
+            } else if copy_src {
+                if st.blit_source.as_ref().is_none_or(|texture| {
+                    texture.size() != size || texture.format() != src.format()
+                }) {
+                    st.blit_source = Some(self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("Present source"),
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: src.format(),
+                        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    }));
+                }
+                let copy = st.blit_source.as_ref().unwrap();
+                enc.copy_texture_to_texture(src.as_image_copy(), copy.as_image_copy(), size);
+                copy
+            } else {
+                self.queue.submit(frame_cmd);
+                return;
+            };
+            let source = sampled.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                mip_level_count: Some(1),
+                array_layer_count: Some(1),
+                ..Default::default()
+            });
+            let target = frame
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            st.blitter.copy(&self.device, &mut enc, &source, &target);
+        } else {
+            self.queue.submit(frame_cmd);
+            return;
+        }
+        self.queue
+            .submit(frame_cmd.into_iter().chain([enc.finish()]));
+        self.queue.present(frame);
+        if let Some(((timings, started), acquire_elapsed)) =
+            self.timings.as_ref().zip(started).zip(acquire_elapsed)
+        {
+            let elapsed = started.elapsed();
+            let mut timings = timings.lock().unwrap();
+            timings.surface_acquire.record(acquire_elapsed);
+            timings.present.record(elapsed);
+        }
     }
 }
 
@@ -1929,9 +2174,9 @@ fn read_origin3d(mem: &SharedMem, ptr: i32) -> wasmtime::Result<wgpu::Origin3d> 
 
 fn read_extent3d(mem: &SharedMem, ptr: i32) -> wasmtime::Result<wgpu::Extent3d> {
     Ok(wgpu::Extent3d {
-        width: mem.read_u32(ptr)?.max(1),
-        height: mem.read_u32(ptr + 4)?.max(1),
-        depth_or_array_layers: mem.read_u32(ptr + 8)?.max(1),
+        width: mem.read_u32(ptr)?,
+        height: mem.read_u32(ptr + 4)?,
+        depth_or_array_layers: mem.read_u32(ptr + 8)?,
     })
 }
 
@@ -1990,6 +2235,32 @@ fn read_stencil_face(mem: &SharedMem, ptr: i32) -> wasmtime::Result<wgpu::Stenci
         fail_op: id_to_stencil_op(mem.read_u32(ptr + 4)?),
         depth_fail_op: id_to_stencil_op(mem.read_u32(ptr + 8)?),
         pass_op: id_to_stencil_op(mem.read_u32(ptr + 12)?),
+    })
+}
+
+fn read_depth_stencil_state(
+    mem: &SharedMem,
+    ptr: i32,
+) -> wasmtime::Result<wgpu::DepthStencilState> {
+    let format = required_texture_format(mem.read_u32(ptr + 4)?)?;
+    let has_depth = format.has_depth_aspect();
+    let depth_write = mem.read_u32(ptr + 8)? == 1;
+    let depth_compare = id_to_compare_opt(mem.read_u32(ptr + 12)?);
+    Ok(wgpu::DepthStencilState {
+        format,
+        depth_write_enabled: has_depth.then_some(depth_write),
+        depth_compare: depth_compare.filter(|_| has_depth),
+        stencil: wgpu::StencilState {
+            front: read_stencil_face(mem, ptr + 16)?,
+            back: read_stencil_face(mem, ptr + 32)?,
+            read_mask: mem.read_u32(ptr + 48)?,
+            write_mask: mem.read_u32(ptr + 52)?,
+        },
+        bias: wgpu::DepthBiasState {
+            constant: mem.read_i32(ptr + 56)?,
+            slope_scale: mem.read_f32(ptr + 60)?,
+            clamp: mem.read_f32(ptr + 64)?,
+        },
     })
 }
 
@@ -2162,6 +2433,11 @@ fn texture_format_to_id(fmt: wgpu::TextureFormat) -> Option<i32> {
     })
 }
 
+fn required_texture_format(id: u32) -> wasmtime::Result<wgpu::TextureFormat> {
+    id_to_texture_format(id)
+        .ok_or_else(|| wasmtime::format_err!("unsupported WebGPU texture format {id}"))
+}
+
 fn id_to_texture_format(id: u32) -> Option<wgpu::TextureFormat> {
     use wgpu::AstcBlock::*;
     use wgpu::AstcChannel::*;
@@ -2240,34 +2516,147 @@ fn id_to_texture_format(id: u32) -> Option<wgpu::TextureFormat> {
         71 => EacR11Snorm,
         72 => EacRg11Unorm,
         73 => EacRg11Snorm,
-        74 => Astc { block: B4x4, channel: Unorm },
-        75 => Astc { block: B4x4, channel: UnormSrgb },
-        76 => Astc { block: B5x4, channel: Unorm },
-        77 => Astc { block: B5x4, channel: UnormSrgb },
-        78 => Astc { block: B5x5, channel: Unorm },
-        79 => Astc { block: B5x5, channel: UnormSrgb },
-        80 => Astc { block: B6x5, channel: Unorm },
-        81 => Astc { block: B6x5, channel: UnormSrgb },
-        82 => Astc { block: B6x6, channel: Unorm },
-        83 => Astc { block: B6x6, channel: UnormSrgb },
-        84 => Astc { block: B8x5, channel: Unorm },
-        85 => Astc { block: B8x5, channel: UnormSrgb },
-        86 => Astc { block: B8x6, channel: Unorm },
-        87 => Astc { block: B8x6, channel: UnormSrgb },
-        88 => Astc { block: B8x8, channel: Unorm },
-        89 => Astc { block: B8x8, channel: UnormSrgb },
-        90 => Astc { block: B10x5, channel: Unorm },
-        91 => Astc { block: B10x5, channel: UnormSrgb },
-        92 => Astc { block: B10x6, channel: Unorm },
-        93 => Astc { block: B10x6, channel: UnormSrgb },
-        94 => Astc { block: B10x8, channel: Unorm },
-        95 => Astc { block: B10x8, channel: UnormSrgb },
-        96 => Astc { block: B10x10, channel: Unorm },
-        97 => Astc { block: B10x10, channel: UnormSrgb },
-        98 => Astc { block: B12x10, channel: Unorm },
-        99 => Astc { block: B12x10, channel: UnormSrgb },
-        100 => Astc { block: B12x12, channel: Unorm },
-        101 => Astc { block: B12x12, channel: UnormSrgb },
+        74 => Astc {
+            block: B4x4,
+            channel: Unorm,
+        },
+        75 => Astc {
+            block: B4x4,
+            channel: UnormSrgb,
+        },
+        76 => Astc {
+            block: B5x4,
+            channel: Unorm,
+        },
+        77 => Astc {
+            block: B5x4,
+            channel: UnormSrgb,
+        },
+        78 => Astc {
+            block: B5x5,
+            channel: Unorm,
+        },
+        79 => Astc {
+            block: B5x5,
+            channel: UnormSrgb,
+        },
+        80 => Astc {
+            block: B6x5,
+            channel: Unorm,
+        },
+        81 => Astc {
+            block: B6x5,
+            channel: UnormSrgb,
+        },
+        82 => Astc {
+            block: B6x6,
+            channel: Unorm,
+        },
+        83 => Astc {
+            block: B6x6,
+            channel: UnormSrgb,
+        },
+        84 => Astc {
+            block: B8x5,
+            channel: Unorm,
+        },
+        85 => Astc {
+            block: B8x5,
+            channel: UnormSrgb,
+        },
+        86 => Astc {
+            block: B8x6,
+            channel: Unorm,
+        },
+        87 => Astc {
+            block: B8x6,
+            channel: UnormSrgb,
+        },
+        88 => Astc {
+            block: B8x8,
+            channel: Unorm,
+        },
+        89 => Astc {
+            block: B8x8,
+            channel: UnormSrgb,
+        },
+        90 => Astc {
+            block: B10x5,
+            channel: Unorm,
+        },
+        91 => Astc {
+            block: B10x5,
+            channel: UnormSrgb,
+        },
+        92 => Astc {
+            block: B10x6,
+            channel: Unorm,
+        },
+        93 => Astc {
+            block: B10x6,
+            channel: UnormSrgb,
+        },
+        94 => Astc {
+            block: B10x8,
+            channel: Unorm,
+        },
+        95 => Astc {
+            block: B10x8,
+            channel: UnormSrgb,
+        },
+        96 => Astc {
+            block: B10x10,
+            channel: Unorm,
+        },
+        97 => Astc {
+            block: B10x10,
+            channel: UnormSrgb,
+        },
+        98 => Astc {
+            block: B12x10,
+            channel: Unorm,
+        },
+        99 => Astc {
+            block: B12x10,
+            channel: UnormSrgb,
+        },
+        100 => Astc {
+            block: B12x12,
+            channel: Unorm,
+        },
+        101 => Astc {
+            block: B12x12,
+            channel: UnormSrgb,
+        },
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmtime::{Config, Engine, MemoryType, SharedMemory};
+
+    #[test]
+    fn stencil_only_state_leaves_depth_disabled() {
+        let mut config = Config::new();
+        config.wasm_threads(true).shared_memory(true);
+        let engine = Engine::new(&config).unwrap();
+        let memory =
+            SharedMem::new(SharedMemory::new(&engine, MemoryType::shared(1, 1).unwrap()).unwrap());
+        let descriptor = 64;
+        memory.write_u32(descriptor + 4, 44).unwrap(); // Stencil8
+        memory.write_u32(descriptor + 8, 2).unwrap(); // WGPUOptionalBool_Undefined
+        let stencil = read_depth_stencil_state(&memory, descriptor).unwrap();
+        assert_eq!(stencil.format, wgpu::TextureFormat::Stencil8);
+        assert_eq!(stencil.depth_write_enabled, None);
+        assert_eq!(stencil.depth_compare, None);
+
+        memory.write_u32(descriptor + 4, 46).unwrap(); // Depth24Plus
+        let disabled = read_depth_stencil_state(&memory, descriptor).unwrap();
+        assert_eq!(disabled.depth_write_enabled, Some(false));
+        memory.write_u32(descriptor + 8, 1).unwrap();
+        let enabled = read_depth_stencil_state(&memory, descriptor).unwrap();
+        assert_eq!(enabled.depth_write_enabled, Some(true));
+    }
 }

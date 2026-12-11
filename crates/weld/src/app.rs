@@ -1,376 +1,132 @@
-mod audio;
-mod backends;
-mod em_asm;
-mod embind;
-mod fibers;
-mod gfx;
-mod memory;
-mod network;
-mod opfs;
-mod platform;
-mod rna;
-mod runtime;
-mod threads;
-mod wasi;
-mod wgpu_backend;
-
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::Duration;
-use wasmtime::{Config, Engine, Linker, MemoryType, Module, Result, SharedMemory, Store};
+use std::time::{Duration, Instant};
+use wasmtime::{
+    Cache, CacheConfig, Config, Engine, ExternType, Linker, Module, Result, SharedMemory, Store,
+};
 use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{CursorGrabMode, Window, WindowId};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
-use crate::backends::{HttpRequest, WebGpuBackend, normalize_roblosecurity};
+use crate::backends::{HttpRequest, Timing, WebGpuBackend, is_roblox_https};
 use crate::embind::{EmbindArg, call_function, has_function};
 use crate::memory::{SharedMem, instance_free, instance_malloc};
 use crate::runtime::{
-    ExitStatus, LiveRuntimeUnwind, MainThreadTask, PlatformInputEvent, RuntimeConfig,
-    RuntimeState, StoreState,
+    ExitStatus, LiveRuntimeUnwind, MainThreadTask, PlatformInputEvent, RuntimeConfig, RuntimeState,
+    StoreState,
 };
+use crate::text_input::TextEdit;
 use crate::wgpu_backend::RealWebGpu;
+use crate::{WeldHandle, em_asm, embind, fibers, gfx, network, opfs, platform, threads, wasi};
 
-fn load_config_file(cfg: &mut RuntimeConfig, path: &Path) {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return;
-    };
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        eprintln!("[Config] Failed to parse JSON config from {}", path.display());
-        return;
-    };
-    if let Some(pid) = map.get("place_id").or_else(|| map.get("placeId")) {
-        if let Some(n) = pid.as_u64() {
-            cfg.place_id = Some(n);
-        } else if let Some(s) = pid.as_str() {
-            cfg.place_id = parse_place_id_arg(s);
-        }
+pub(crate) fn run(config: RuntimeConfig, handle: WeldHandle, headless: bool) -> anyhow::Result<()> {
+    if handle.is_stopping() {
+        return Ok(());
     }
-    if let Some(c) = map
-        .get("auth_cookie")
-        .or_else(|| map.get("authCookie"))
-        .or_else(|| map.get("cookie"))
-        .and_then(|v| v.as_str())
-    {
-        let clean = normalize_roblosecurity(c);
-        if !clean.is_empty() {
-            cfg.auth_cookie = Some(clean);
-        }
-    }
-    if let Some(url) = map
-        .get("base_url")
-        .or_else(|| map.get("roblox_base_url"))
-        .or_else(|| map.get("baseUrl"))
-        .and_then(|v| v.as_str())
-    {
-        if !url.trim().is_empty() {
-            cfg.roblox_base_url = ensure_trailing_slash(url);
-        }
-    }
-    if let Some(eurl) = map
-        .get("engine_base_url")
-        .or_else(|| map.get("engineBase"))
-        .and_then(|v| v.as_str())
-    {
-        if !eurl.trim().is_empty() {
-            cfg.engine_base_url = eurl.trim().trim_end_matches('/').to_owned();
-        }
-    }
-    if let Some(ch) = map.get("channel").and_then(|v| v.as_str()) {
-        cfg.channel = ch.to_owned();
-    }
-    if let Some(w) = map.get("width").and_then(|v| v.as_i64()) {
-        cfg.width = (w as i32).max(1);
-    }
-    if let Some(h) = map.get("height").and_then(|v| v.as_i64()) {
-        cfg.height = (h as i32).max(1);
-    }
-    if let Some(wgpu) = map.get("enable_webgpu").and_then(|v| v.as_bool()) {
-        cfg.enable_webgpu = wgpu;
-    }
-    if let Some(aud) = map
-        .get("enable_audio")
-        .or_else(|| map.get("audio"))
-        .and_then(|v| v.as_bool())
-    {
-        cfg.enable_audio = aud;
-    }
-    if let Some(wk) = map.get("audio_worklet").and_then(|v| v.as_bool()) {
-        cfg.audio_worklet = wk;
-    }
-    if let Some(vol) = map
-        .get("audio_volume")
-        .or_else(|| map.get("volume"))
-        .and_then(|v| v.as_f64())
-    {
-        cfg.audio_volume = (vol as f32).clamp(0.0, 2.0);
-    }
-    if let Some(m) = map
-        .get("audio_muted")
-        .or_else(|| map.get("mute"))
-        .and_then(|v| v.as_bool())
-    {
-        cfg.audio_muted = m;
-    }
-    println!("[Config] Loaded settings from {}", path.display());
-}
-
-fn ensure_trailing_slash(url: &str) -> String {
-    let t = url.trim();
-    let with_scheme = if t.contains("://") {
-        t.to_owned()
-    } else {
-        format!("https://{t}")
-    };
-    if with_scheme.ends_with('/') {
-        with_scheme
-    } else {
-        format!("{with_scheme}/")
-    }
-}
-
-fn parse_place_id_arg(s: &str) -> Option<u64> {
-    let trimmed = s.trim();
-    if let Ok(id) = trimmed.parse::<u64>() {
-        return (id > 0).then_some(id);
-    }
-    if let Some(idx) = trimmed.find("placeId=") {
-        let rest = &trimmed[idx + "placeId=".len()..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(id) = digits.parse::<u64>() {
-            return (id > 0).then_some(id);
-        }
-    }
-    if let Some(idx) = trimmed.find("/games/") {
-        let rest = &trimmed[idx + "/games/".len()..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(id) = digits.parse::<u64>() {
-            return (id > 0).then_some(id);
-        }
-    }
-    None
-}
-
-fn print_usage() {
-    println!(
-        "\
-Usage: weld_runtime [OPTIONS] [PLACE_ID_OR_URL]
-
-Options:
-  -p, --place-id <ID|URL>   Roblox Place ID or game URL (env: ROBLOX_PLACE_ID)
-  -c, --cookie <COOKIE>     .ROBLOSECURITY auth cookie (env: ROBLOX_COOKIE)
-      --cookie-file <PATH>  Read .ROBLOSECURITY cookie from file (default checks ./.roblosecurity, ./rbx-storage/auth_cookie.txt)
-      --config <PATH>       Load JSON config (default checks ./weld.json)
-      --base-url <URL>      Roblox base URL (default: https://www.roblox.com/)
-      --engine-base <URL>   CDN engine base URL for VFS assets (env: ROBLOX_ENGINE_BASE_URL)
-      --channel <NAME>      Engine channel override (env: ROBLOX_CHANNEL)
-      --headless            Run without creating a GUI window (uses HeadlessWebGpu)
-      --no-webgpu           Force WebGL fallback instead of WebGPU
-      --no-audio            Disable audio output (uses silent NullAudioBackend)
-      --mute                Start with audio output muted
-      --volume <0.0..2.0>   Set master output volume (default: 1.0)
-      --audio-script-proc   Use FMOD ScriptProcessor fallback instead of AudioWorklet fastpath
-  -h, --help                Show this help message"
-    );
-}
-
-fn parse_args(cfg: &mut RuntimeConfig) -> bool {
-    let default_cfg_path = Path::new("./weld.json");
-    if default_cfg_path.is_file() {
-        load_config_file(cfg, default_cfg_path);
-    }
-
-    let mut headless = false;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-h" | "--help" => {
-                print_usage();
-                std::process::exit(0);
-            }
-            "--headless" => headless = true,
-            "--no-webgpu" => cfg.enable_webgpu = false,
-            "--no-audio" => cfg.enable_audio = false,
-            "--mute" => cfg.audio_muted = true,
-            "--audio-script-proc" => cfg.audio_worklet = false,
-            "--volume" => {
-                if let Some(v) = args.next() {
-                    if let Ok(vol) = v.trim().parse::<f32>() {
-                        cfg.audio_volume = vol.clamp(0.0, 2.0);
-                    }
-                }
-            }
-            "--config" => {
-                if let Some(v) = args.next() {
-                    load_config_file(cfg, Path::new(&v));
-                }
-            }
-            "-p" | "--place-id" => {
-                if let Some(v) = args.next() {
-                    cfg.place_id = parse_place_id_arg(&v);
-                }
-            }
-            "--base-url" => {
-                if let Some(v) = args.next() {
-                    cfg.roblox_base_url = ensure_trailing_slash(&v);
-                }
-            }
-            "--engine-base" => {
-                if let Some(v) = args.next() {
-                    let clean = v.trim().trim_end_matches('/');
-                    if !clean.is_empty() {
-                        cfg.engine_base_url = clean.to_owned();
-                    }
-                }
-            }
-            "--channel" => {
-                if let Some(v) = args.next() {
-                    cfg.channel = v;
-                }
-            }
-            "-c" | "--cookie" => {
-                if let Some(v) = args.next() {
-                    let clean = normalize_roblosecurity(&v);
-                    if !clean.is_empty() {
-                        cfg.auth_cookie = Some(clean);
-                    }
-                }
-            }
-            "--cookie-file" => {
-                if let Some(v) = args.next() {
-                    match std::fs::read_to_string(&v) {
-                        Ok(raw) => {
-                            let clean = normalize_roblosecurity(&raw);
-                            if !clean.is_empty() {
-                                cfg.auth_cookie = Some(clean);
-                            }
-                        }
-                        Err(e) => eprintln!("[Config] Failed to read cookie file {v}: {e}"),
-                    }
-                }
-            }
-            other if !other.starts_with('-') && cfg.place_id.is_none() => {
-                cfg.place_id = parse_place_id_arg(other);
-            }
-            _ => {}
-        }
-    }
-    headless
-}
-
-fn main() -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    println!("=== WeldRuntime ===");
-    let mut rt_config = RuntimeConfig::default();
-    let headless = parse_args(&mut rt_config);
-
-    match rt_config.place_id {
-        Some(pid) => println!("[Config] Startup place_id = {pid}"),
-        None => eprintln!(
-            "[Config] Warning: startup place_id is not set! Engine will exit after init.\n\
-             [Config] Pass `--place-id <ID>` (or `ROBLOX_PLACE_ID=<ID>` / `weld.json`) to join a place."
-        ),
-    }
-    if let Some(ref c) = rt_config.auth_cookie {
-        println!("[Config] Auth cookie loaded (len={} chars)", c.len());
-    } else {
-        eprintln!(
-            "[Config] Warning: no .ROBLOSECURITY cookie configured (`--cookie`, `--cookie-file`, `ROBLOX_COOKIE`, or `./.roblosecurity`).\n\
-             [Config] Joining public Roblox servers requires an authenticated session."
-        );
-    }
-
     if headless {
-        let rt_ref = Arc::new(std::sync::OnceLock::<Arc<RuntimeState>>::new());
-        run_wasm_main(rt_config, None, rt_ref)
-    } else {
-        eprintln!("[winit] Creating EventLoop...");
-        let event_loop = EventLoop::new().map_err(|e| wasmtime::format_err!("EventLoop: {e}"))?;
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            std::time::Instant::now() + Duration::from_millis(16),
-        ));
-        let mut app = WeldApp {
-            config: Some(rt_config),
-            window: None,
-            rt_slot: Arc::new(std::sync::OnceLock::new()),
-            wasm_thread: None,
-            modifiers: ModifiersState::empty(),
-        };
-        eprintln!("[winit] Running EventLoop...");
-        event_loop
-            .run_app(&mut app)
-            .map_err(|e| wasmtime::format_err!("EventLoop run: {e}"))?;
-        if let Some(handle) = app.wasm_thread.take() {
-            if let Err(e) = handle.join() {
-                eprintln!("[Runtime] WASM thread panicked: {e:?}");
-            }
-        }
-        Ok(())
+        return run_wasm_main(config, None, &handle).map_err(|err| anyhow::anyhow!("{err:#}"));
     }
+
+    let event_loop = EventLoop::new()?;
+    let mut app = WeldApp {
+        config: Some(config),
+        window: None,
+        handle,
+        wasm_thread: None,
+        startup_error: None,
+        modifiers: ModifiersState::empty(),
+        ime_allowed: false,
+        fullscreen: false,
+        text_shortcuts_down: HashSet::new(),
+        #[cfg(windows)]
+        text_overlay: crate::windows_text::Overlay::default(),
+    };
+    let loop_result = event_loop.run_app(&mut app);
+    app.handle.shutdown();
+    if let Some(worker) = app.wasm_thread.take() {
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("WASM thread panicked"))?
+            .map_err(|err| anyhow::anyhow!("{err:#}"))?;
+    }
+    if let Some(err) = app.startup_error {
+        return Err(err);
+    }
+    loop_result?;
+    Ok(())
 }
 
 struct WeldApp {
+    #[cfg(windows)]
+    text_overlay: crate::windows_text::Overlay,
     config: Option<RuntimeConfig>,
     window: Option<Arc<Window>>,
-    rt_slot: Arc<std::sync::OnceLock<Arc<RuntimeState>>>,
-    wasm_thread: Option<thread::JoinHandle<()>>,
+    handle: WeldHandle,
+    wasm_thread: Option<thread::JoinHandle<Result<()>>>,
+    startup_error: Option<anyhow::Error>,
     modifiers: ModifiersState,
+    ime_allowed: bool,
+    fullscreen: bool,
+    text_shortcuts_down: HashSet<PhysicalKey>,
 }
 
 impl ApplicationHandler for WeldApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if self.handle.is_stopping() {
+            event_loop.exit();
             return;
         }
-        eprintln!("[winit] resumed: creating window...");
-        let cfg = self.config.take().unwrap_or_default();
+        let Some(mut cfg) = self.config.take() else {
+            return;
+        };
         let attrs = Window::default_attributes()
-            .with_title("Roblox WebClient (WeldRuntime / wgpu)")
+            .with_title("Roblox WebClient · Weld")
             .with_inner_size(winit::dpi::LogicalSize::new(
                 cfg.width as f64,
                 cfg.height as f64,
             ));
-        let window = Arc::new(
-            event_loop
-                .create_window(attrs)
-                .expect("failed to create winit window"),
-        );
-        eprintln!("[winit] Window created, initializing wgpu...");
-        let dpr = window.scale_factor();
-        let phys = window.inner_size();
-
-        let mut cfg = cfg;
-        cfg.width = phys.width.max(1) as i32;
-        cfg.height = phys.height.max(1) as i32;
-        cfg.device_pixel_ratio = dpr;
-
-        let webgpu: Arc<dyn WebGpuBackend> = match RealWebGpu::new(window.clone()) {
-            Ok(gpu) => Arc::new(gpu),
-            Err(e) => {
-                eprintln!("[wgpu] Failed to initialize real WebGPU backend: {e:#}");
-                std::process::exit(1);
-            }
+        let init = || -> anyhow::Result<_> {
+            let window = Arc::new(event_loop.create_window(attrs)?);
+            // Roblox draws its own cursor. Winit hides the system cursor only
+            // while the pointer is over the window's client area.
+            window.set_cursor_visible(false);
+            let size = window.inner_size();
+            cfg.width = size.width.max(1) as i32;
+            cfg.height = size.height.max(1) as i32;
+            cfg.device_pixel_ratio = window.scale_factor();
+            let gpu: Option<Arc<dyn WebGpuBackend>> = if cfg.enable_webgpu {
+                Some(Arc::new(RealWebGpu::new(
+                    window.clone(),
+                    cfg.present_mode,
+                    cfg.verbose,
+                )?))
+            } else {
+                None
+            };
+            let controller = self.handle.clone();
+            let worker = thread::Builder::new()
+                .name("rbx-wasm-main".into())
+                .spawn(move || run_wasm_main(cfg, gpu, &controller))?;
+            Ok((window, worker))
         };
-
-        self.window = Some(window);
-        let rt_slot = self.rt_slot.clone();
-        let handle = thread::Builder::new()
-            .name("rbx-wasm-main".into())
-            .spawn(move || {
-                if let Err(err) = run_wasm_main(cfg, Some(webgpu), rt_slot.clone()) {
-                    eprintln!("[Runtime] Fatal WASM error: {err:#}");
-                }
-                if let Some(rt) = rt_slot.get() {
-                    rt.should_exit.store(true, Ordering::SeqCst);
-                }
-            })
-            .expect("failed to spawn rbx-wasm-main thread");
-        self.wasm_thread = Some(handle);
+        match init() {
+            Ok((window, worker)) => {
+                self.window = Some(window);
+                self.wasm_thread = Some(worker);
+            }
+            Err(err) => {
+                self.startup_error = Some(err);
+                event_loop.exit();
+            }
+        }
     }
 
     fn window_event(
@@ -379,13 +135,18 @@ impl ApplicationHandler for WeldApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
-        let rt = self.rt_slot.get().cloned();
+        let rt = self.handle.runtime();
         match event {
             WindowEvent::CloseRequested => {
-                if let Some(ref rt) = rt {
-                    rt.should_exit.store(true, Ordering::SeqCst);
-                }
+                self.handle.shutdown();
                 event_loop.exit();
+            }
+            WindowEvent::Occluded(occluded) => {
+                if let Some(ref rt) = rt {
+                    rt.push_main_task(MainThreadTask::InputEvent(
+                        PlatformInputEvent::VisibilityChanged { visible: !occluded },
+                    ));
+                }
             }
             WindowEvent::Resized(new_size) => {
                 let w = new_size.width.max(1);
@@ -411,19 +172,15 @@ impl ApplicationHandler for WeldApp {
                 self.modifiers = mods.state();
                 if let Some(ref rt) = rt {
                     let s = self.modifiers;
-                    rt.platform.lock().unwrap().modifiers = (
-                        s.control_key(),
-                        s.shift_key(),
-                        s.alt_key(),
-                        s.super_key(),
-                    );
+                    rt.platform.lock().unwrap().modifiers =
+                        (s.control_key(), s.shift_key(), s.alt_key(), s.super_key());
                 }
             }
             WindowEvent::Focused(focused) => {
                 if !focused {
+                    self.text_shortcuts_down.clear();
                     if let Some(ref w) = self.window {
                         let _ = w.set_cursor_grab(CursorGrabMode::None);
-                        w.set_cursor_visible(true);
                     }
                 }
                 if let Some(ref rt) = rt {
@@ -440,9 +197,47 @@ impl ApplicationHandler for WeldApp {
                     }));
                 }
             }
-            WindowEvent::KeyboardInput { event: kev, .. } => {
+            WindowEvent::KeyboardInput {
+                event: kev,
+                is_synthetic,
+                ..
+            } => {
                 if let Some(ref rt) = rt {
                     let is_down = kev.state == ElementState::Pressed;
+                    if kev.physical_key == PhysicalKey::Code(KeyCode::F11) {
+                        if is_down && !kev.repeat && !is_synthetic {
+                            rt.platform.lock().unwrap().toggle_fullscreen ^= true;
+                        }
+                        return;
+                    }
+                    let edit = if is_down && !is_synthetic {
+                        keyboard_text_edit(&kev, self.modifiers, self.window.as_deref())
+                    } else {
+                        None
+                    };
+                    if !kev.repeat
+                        && edit.as_ref().is_some_and(TextEdit::is_shortcut)
+                        && rt
+                            .platform
+                            .lock()
+                            .unwrap()
+                            .text_box
+                            .as_ref()
+                            .is_some_and(|input| input.focused)
+                    {
+                        self.text_shortcuts_down.insert(kev.physical_key);
+                    }
+                    let captured = if is_down {
+                        self.text_shortcuts_down.contains(&kev.physical_key)
+                    } else {
+                        self.text_shortcuts_down.remove(&kev.physical_key)
+                    };
+                    if captured {
+                        if let Some(edit) = edit.filter(TextEdit::is_shortcut) {
+                            rt.push_main_task(MainThreadTask::TextEdit(edit));
+                        }
+                        return;
+                    }
                     let (ctrl, shift, alt, meta) = (
                         self.modifiers.control_key(),
                         self.modifiers.shift_key(),
@@ -474,6 +269,14 @@ impl ApplicationHandler for WeldApp {
                         alt,
                         meta,
                     }));
+                    if let Some(edit) = edit {
+                        rt.push_main_task(MainThreadTask::TextEdit(edit));
+                    }
+                }
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                if let Some(ref rt) = rt {
+                    rt.push_main_task(MainThreadTask::TextEdit(TextEdit::Insert(text)));
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -548,27 +351,27 @@ impl ApplicationHandler for WeldApp {
             WindowEvent::MouseWheel { delta, .. } => {
                 if let Some(ref rt) = rt {
                     let (delta_x, delta_y, delta_mode) = match delta {
-                        MouseScrollDelta::LineDelta(x, y) => (-x as f64 * 40.0, -y as f64 * 40.0, 0),
+                        MouseScrollDelta::LineDelta(x, y) => {
+                            (-x as f64 * 40.0, -y as f64 * 40.0, 0)
+                        }
                         MouseScrollDelta::PixelDelta(pos) => (-pos.x, -pos.y, 0),
                     };
                     let (x, y, buttons, (ctrl, shift, alt, meta)) = {
                         let p = rt.platform.lock().unwrap();
                         (p.cursor_x, p.cursor_y, p.mouse_buttons, p.modifiers)
                     };
-                    rt.push_main_task(MainThreadTask::InputEvent(
-                        PlatformInputEvent::MouseWheel {
-                            delta_x,
-                            delta_y,
-                            delta_mode,
-                            x,
-                            y,
-                            buttons,
-                            ctrl,
-                            shift,
-                            alt,
-                            meta,
-                        },
-                    ));
+                    rt.push_main_task(MainThreadTask::InputEvent(PlatformInputEvent::MouseWheel {
+                        delta_x,
+                        delta_y,
+                        delta_mode,
+                        x,
+                        y,
+                        buttons,
+                        ctrl,
+                        shift,
+                        alt,
+                        meta,
+                    }));
                 }
             }
             _ => {}
@@ -581,8 +384,11 @@ impl ApplicationHandler for WeldApp {
         _device_id: DeviceId,
         event: DeviceEvent,
     ) {
-        if let DeviceEvent::MouseMotion { delta: (dx_f, dy_f) } = event {
-            if let Some(rt) = self.rt_slot.get() {
+        if let DeviceEvent::MouseMotion {
+            delta: (dx_f, dy_f),
+        } = event
+        {
+            if let Some(rt) = self.handle.runtime() {
                 let state_opt = {
                     let p = rt.platform.lock().unwrap();
                     if p.pointer_locked {
@@ -615,79 +421,295 @@ impl ApplicationHandler for WeldApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(rt) = self.rt_slot.get() {
-            if rt.should_exit.load(Ordering::SeqCst) {
-                event_loop.exit();
-                return;
-            }
+        if self.handle.is_stopping()
+            || self
+                .wasm_thread
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished())
+        {
+            event_loop.exit();
+            return;
+        }
+        let mut next_swap = None;
+        if let Some(rt) = self.handle.runtime() {
+            next_swap = rt.swap_frame(false);
             if let Some(ref w) = self.window {
-                let lock_change = {
+                #[cfg(windows)]
+                {
+                    let view = {
+                        let state = rt.platform.lock().unwrap();
+                        state
+                            .text_box
+                            .as_ref()
+                            .and_then(crate::text_input::TextBox::view)
+                    };
+                    self.text_overlay.update(w, view);
+                }
+                let (lock_change, toggle_fullscreen, ime_allowed) = {
                     let mut p = rt.platform.lock().unwrap();
-                    if p.pointer_lock_dirty {
-                        p.pointer_lock_dirty = false;
-                        Some(p.pointer_locked)
-                    } else {
-                        None
-                    }
+                    let lock_change =
+                        std::mem::take(&mut p.pointer_lock_dirty).then_some(p.pointer_locked);
+                    let toggle_fullscreen = std::mem::take(&mut p.toggle_fullscreen);
+                    let ime_allowed = p.page_visible
+                        && p.text_box
+                            .as_ref()
+                            .is_some_and(|input| input.focused && !input.read_only);
+                    (lock_change, toggle_fullscreen, ime_allowed)
                 };
+                if self.ime_allowed != ime_allowed {
+                    w.set_ime_allowed(ime_allowed);
+                    self.ime_allowed = ime_allowed;
+                }
+                if toggle_fullscreen {
+                    let mode = w
+                        .fullscreen()
+                        .is_none()
+                        .then_some(Fullscreen::Borderless(None));
+                    w.set_fullscreen(mode);
+                }
+                let fullscreen = w.fullscreen().is_some();
+                if self.fullscreen != fullscreen {
+                    self.fullscreen = fullscreen;
+                    rt.push_main_task(MainThreadTask::FullscreenChanged(fullscreen));
+                }
                 if let Some(locked) = lock_change {
                     if locked {
                         let _ = w
                             .set_cursor_grab(CursorGrabMode::Locked)
                             .or_else(|_| w.set_cursor_grab(CursorGrabMode::Confined));
-                        w.set_cursor_visible(false);
                     } else {
                         let _ = w.set_cursor_grab(CursorGrabMode::None);
-                        w.set_cursor_visible(true);
                     }
                 }
             }
         }
+        let next_platform_update = Instant::now() + Duration::from_millis(8);
         event_loop.set_control_flow(ControlFlow::WaitUntil(
-            std::time::Instant::now() + Duration::from_millis(8),
+            next_swap.map_or(next_platform_update, |swap| swap.min(next_platform_update)),
         ));
+    }
+}
+
+fn keyboard_text_edit(
+    key: &KeyEvent,
+    modifiers: ModifiersState,
+    _window: Option<&Window>,
+) -> Option<TextEdit> {
+    let extend = modifiers.shift_key();
+    let shortcut = modifiers.super_key() || (modifiers.control_key() && !modifiers.alt_key());
+    if shortcut {
+        match key.physical_key {
+            PhysicalKey::Code(KeyCode::KeyA) => return Some(TextEdit::SelectAll),
+            #[cfg(windows)]
+            PhysicalKey::Code(KeyCode::KeyC | KeyCode::KeyV) => {
+                let owner = crate::windows_text::window_handle(_window?)?;
+                return Some(TextEdit::Clipboard {
+                    owner: owner.0 as usize,
+                    copy: key.physical_key == PhysicalKey::Code(KeyCode::KeyC),
+                });
+            }
+            _ => {}
+        }
+    }
+    match key.logical_key {
+        Key::Named(NamedKey::Enter) => Some(TextEdit::Enter),
+        Key::Named(NamedKey::Backspace) => Some(TextEdit::Backspace),
+        Key::Named(NamedKey::Delete) => Some(TextEdit::Delete),
+        Key::Named(NamedKey::ArrowLeft) => Some(TextEdit::Move {
+            right: false,
+            extend,
+        }),
+        Key::Named(NamedKey::ArrowRight) => Some(TextEdit::Move {
+            right: true,
+            extend,
+        }),
+        Key::Named(NamedKey::Home) => Some(TextEdit::LineBoundary { end: false, extend }),
+        Key::Named(NamedKey::End) => Some(TextEdit::LineBoundary { end: true, extend }),
+        _ if !shortcut => key
+            .text
+            .as_ref()
+            .map(|text| TextEdit::Insert(text.to_string())),
+        _ => None,
+    }
+}
+
+struct LoopTimings {
+    since: Instant,
+    wasm: Timing,
+    tasks: Timing,
+    #[cfg(windows)]
+    cpu: Option<CpuTimes>,
+}
+
+#[cfg(windows)]
+struct CpuTimes {
+    wasm_main: u64,
+    process: u64,
+}
+
+#[cfg(windows)]
+impl CpuTimes {
+    fn read() -> Option<Self> {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetThreadTimes,
+        };
+
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ticks =
+            |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+
+        // SAFETY: Both pseudo-handles refer to the caller and all output pointers
+        // are distinct, valid FILETIME values for the duration of each call.
+        unsafe {
+            GetThreadTimes(
+                GetCurrentThread(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+            .ok()?;
+            let wasm_main = ticks(kernel) + ticks(user);
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+            .ok()?;
+            Some(Self {
+                wasm_main,
+                process: ticks(kernel) + ticks(user),
+            })
+        }
+    }
+}
+
+impl LoopTimings {
+    fn report_if_due(&mut self, gpu: &dyn WebGpuBackend) {
+        let now = Instant::now();
+        let elapsed = now - self.since;
+        if elapsed < Duration::from_secs(3) {
+            return;
+        }
+        self.since = now;
+        let wasm = std::mem::take(&mut self.wasm);
+        let tasks = std::mem::take(&mut self.tasks);
+        let gpu = gpu.take_timings();
+        let present_fps = gpu.present.count as f64 / elapsed.as_secs_f64();
+        #[cfg(not(windows))]
+        let cpu = "";
+        #[cfg(windows)]
+        let cpu = {
+            let current = CpuTimes::read();
+            let cpu = self
+                .cpu
+                .as_ref()
+                .zip(current.as_ref())
+                .map(|(before, after)| {
+                    // FILETIME CPU counters are in units of 100 ns.
+                    let ticks_per_ms = 10_000.0 * elapsed.as_secs_f64();
+                    let main_ms =
+                        after.wasm_main.saturating_sub(before.wasm_main) as f64 / ticks_per_ms;
+                    let process_ms =
+                        after.process.saturating_sub(before.process) as f64 / ticks_per_ms;
+                    format!(" | CPU ms/s: WASM main {main_ms:.0}, process {process_ms:.0}")
+                });
+            self.cpu = current;
+            cpu.unwrap_or_default()
+        };
+        eprintln!(
+            "[Perf] {present_fps:.1} presents/s | WASM iteration: {wasm} | tasks: {tasks} | buffer map: {} | surface acquire: {} | present path: {}{cpu}",
+            gpu.buffer_map, gpu.surface_acquire, gpu.present,
+        );
     }
 }
 
 fn run_wasm_main(
     rt_config: RuntimeConfig,
     webgpu_backend: Option<Arc<dyn WebGpuBackend>>,
-    rt_slot: Arc<std::sync::OnceLock<Arc<RuntimeState>>>,
+    handle: &WeldHandle,
 ) -> Result<()> {
-    println!("[Runtime] Initializing Wasmtime...");
-
     let mut config = Config::new();
     config.wasm_threads(true);
     config.shared_memory(true);
     config.max_wasm_stack(1024 * 1024);
+    if rt_config.wasm_inline {
+        config.compiler_inlining(wasmtime::Inlining::Yes);
+    }
+    let cache_dir = std::path::absolute(rt_config.opfs_dir.join("compiled-wasm"))?;
+    let mut cache_config = CacheConfig::new();
+    cache_config.with_directory(cache_dir);
+    match Cache::new(cache_config) {
+        Ok(cache) => {
+            config.cache(Some(cache));
+        }
+        Err(err) => eprintln!("[Runtime] Wasmtime cache unavailable: {err}"),
+    }
 
     let engine = Engine::new(&config)?;
 
-    let wasm_path = "./resources/WebClient.wasm";
-    let cwasm_path = "./resources/WebClient.cwasm";
-
-    let module = if Path::new(cwasm_path).exists() {
-        println!("[Runtime] Loading precompiled WASM from cache...");
-        unsafe { Module::deserialize_file(&engine, cwasm_path)? }
-    } else {
-        println!("[Runtime] Compiling Roblox WASM (this may take a while)...");
-        let wasm_bytes = std::fs::read(wasm_path)?;
-        let cwasm_bytes = engine.precompile_module(&wasm_bytes)?;
-        std::fs::write(cwasm_path, &cwasm_bytes)?;
-        println!("[Runtime] Saved precompiled module to {cwasm_path}");
-        unsafe { Module::deserialize(&engine, &cwasm_bytes)? }
-    };
-
-    println!("[Runtime] Module ready!");
-
-    let shared_memory = SharedMemory::new(&engine, MemoryType::shared(4096, 65536)?)?;
+    let wasm_path = rt_config.resources_dir.join("WebClient.wasm");
+    println!("[Runtime] Loading {}", wasm_path.display());
+    let wasm = std::fs::read(&wasm_path)?;
+    let abi = em_asm::WebClientAbi::detect(&wasm);
+    if abi == em_asm::WebClientAbi::Unknown {
+        eprintln!(
+            "[Runtime] Unrecognized WebClient.wasm build; native EM_ASM callbacks are unavailable"
+        );
+    }
+    let module = Module::new(&engine, wasm)?;
+    if rt_config.verbose {
+        eprintln!(
+            "[Runtime] ABI={abi:?}, WASM imports={}, WebGPU={}, audio={}, AudioWorklet={}, WASM inlining={}, WebGPU timestamp interval={}",
+            module.imports().len(),
+            rt_config.enable_webgpu && webgpu_backend.is_some(),
+            rt_config.enable_audio,
+            rt_config.audio_worklet,
+            rt_config.wasm_inline,
+            rt_config.webgpu_timestamp_interval.clamp(1, 120)
+        );
+    }
+    if handle.is_stopping() {
+        return Ok(());
+    }
+    let memory_type = module
+        .imports()
+        .find_map(|import| {
+            if import.module() == "env"
+                && import.name() == "memory"
+                && let ExternType::Memory(memory) = import.ty()
+            {
+                return Some(memory);
+            }
+            None
+        })
+        .ok_or_else(|| wasmtime::format_err!("WebClient.wasm does not import env.memory"))?;
+    let shared_memory = SharedMemory::new(&engine, memory_type)?;
+    let windowless = webgpu_backend.is_none();
     let rt = RuntimeState::new(
         engine.clone(),
         SharedMem::new(shared_memory.clone()),
         rt_config,
         webgpu_backend,
+        abi,
     );
-    let _ = rt_slot.set(rt.clone());
+    handle.attach(&rt);
+    struct RunningSession<'a>(&'a WeldHandle);
+    impl Drop for RunningSession<'_> {
+        fn drop(&mut self) {
+            self.0.finish();
+        }
+    }
+    let _session = RunningSession(handle);
+    if rt.should_exit.load(Ordering::SeqCst) {
+        return Ok(());
+    }
 
     let mut store = Store::new(&engine, StoreState::main_thread(rt.clone()));
     let mut linker = Linker::new(&engine);
@@ -695,7 +717,7 @@ fn run_wasm_main(
     linker.define(&store, "env", "memory", shared_memory)?;
 
     wasi::register(&mut linker)?;
-    opfs::register(&mut linker)?;
+    opfs::register(&mut linker, &module)?;
     embind::register(&mut linker)?;
     fibers::register(&mut linker)?;
     em_asm::register(&mut linker)?;
@@ -713,32 +735,18 @@ fn run_wasm_main(
         wasmtime::bail!("Unresolved WASM imports ({}): {:?}", missing.len(), missing);
     }
 
-    println!("[Runtime] Pre-instantiating module (all imports resolved)...");
     let instance_pre = Arc::new(linker.instantiate_pre(&module)?);
     let _ = rt.instance_pre.set(instance_pre.clone());
 
     let instance = instance_pre.instantiate(&mut store)?;
     store.data_mut().instance = Some(instance);
-    println!("[Runtime] WASM instantiated!");
 
     // 1. Global constructors and Embind registration
     let ctors = instance.get_typed_func::<(), ()>(&mut store, "__wasm_call_ctors")?;
-    if let Err(err) = ctors.call(&mut store, ()) {
-        if let Some(code) = extract_exit_or_unwind(&err)? {
-            println!("[Runtime] Exited during ctors with code {code}");
-            return Ok(());
-        }
-    }
+    if let Err(err) = ctors.call(&mut store, ())
+        && let Some(code) = extract_exit_or_unwind(&err)?
     {
-        let embind = rt.embind.lock().unwrap();
-        let mut names: Vec<&str> = embind.functions.keys().map(String::as_str).collect::<HashSet<_>>().into_iter().collect();
-        names.sort();
-        println!(
-            "[Runtime] Constructors executed! Embind types={}, functions={}",
-            embind.types.len(),
-            names.len()
-        );
-        println!("[Embind] Registered: {}", names.join(", "));
+        return exit_status(code);
     }
 
     // 2. VFS and WasmPlayer.js pre-main configuration
@@ -757,7 +765,7 @@ fn run_wasm_main(
 
     match main_fn.call(&mut store, (1, argv_ptr)) {
         Ok(code) => {
-            println!("[Runtime] __main_argc_argv returned {code}");
+            exit_status(code)?;
         }
         Err(err) => {
             if err.is::<wasmtime::ThrownException>() {
@@ -766,8 +774,7 @@ fn run_wasm_main(
             }
             match extract_exit_or_unwind(&err)? {
                 Some(code) => {
-                    println!("[Runtime] __main_argc_argv exited with {code}");
-                    return Ok(());
+                    return exit_status(code);
                 }
                 None => println!("[Runtime] __main_argc_argv unwound into live runtime"),
             }
@@ -785,21 +792,62 @@ fn run_wasm_main(
         .get_typed_func::<(), ()>(&mut store, "main_loop_iteration")
         .ok();
     let mut loop_tick: u64 = 0;
+    let mut timings = rt.config.verbose.then(|| {
+        rt.webgpu_backend.take_timings();
+        LoopTimings {
+            since: Instant::now(),
+            wasm: Timing::default(),
+            tasks: Timing::default(),
+            #[cfg(windows)]
+            cpu: CpuTimes::read(),
+        }
+    });
+    let (wakeup, cvar) = &rt.main_wakeup;
     while !rt.should_exit.load(Ordering::SeqCst)
         && (rt.main_loop_scheduled.load(Ordering::SeqCst)
             || rt.keepalive_count.load(Ordering::SeqCst) > 0)
     {
-        threads::pump_main_tasks(&mut store, instance)?;
+        // Consume previous notifications before taking the next batch of tasks.
+        *wakeup.lock().unwrap() = false;
+        rt.poll_scheduled_exit();
+        if rt.should_exit.load(Ordering::SeqCst) {
+            break;
+        }
+        let tasks_started = timings.as_ref().map(|_| Instant::now());
+        let next_task = match threads::pump_main_tasks(&mut store, instance) {
+            Ok(next_task) => next_task,
+            Err(err) => {
+                if let Some(ExitStatus(code)) = err.downcast_ref::<ExitStatus>() {
+                    return exit_status(*code);
+                }
+                return Err(err);
+            }
+        };
+        if let Some((timings, started)) = timings.as_mut().zip(tasks_started) {
+            timings.tasks.record(started.elapsed());
+        }
+        if rt.should_exit.load(Ordering::SeqCst) {
+            break;
+        }
+        let next_swap = if windowless {
+            rt.swap_frame(false)
+        } else {
+            None
+        };
+        let iteration_started = Instant::now();
         if rt.main_loop_scheduled.load(Ordering::SeqCst) {
             if let Some(ref iter) = iter_fn {
-                if let Err(err) = iter.call(&mut store, ()) {
+                let result = iter.call(&mut store, ());
+                if let Some(timings) = timings.as_mut() {
+                    timings.wasm.record(iteration_started.elapsed());
+                }
+                if let Err(err) = result {
                     if err.is::<wasmtime::ThrownException>() {
                         dump_wasm_exception(&mut store, &rt.memory);
                         return Err(err);
                     }
                     if let Some(code) = extract_exit_or_unwind(&err)? {
-                        println!("[Runtime] Main loop exited with {code}");
-                        break;
+                        return exit_status(code);
                     }
                 }
             }
@@ -814,27 +862,34 @@ fn run_wasm_main(
                 let _ = call_function(&mut store, instance, &rt, "resume_audio", &[]);
             }
         }
+        if let Some(timings) = timings.as_mut() {
+            timings.report_if_due(rt.webgpu_backend.as_ref());
+        }
         let sleep_budget = if rt.main_loop_scheduled.load(Ordering::SeqCst) {
-            Duration::from_millis(2)
+            Duration::from_millis(2).saturating_sub(iteration_started.elapsed())
         } else {
             Duration::from_millis(8)
         };
-        let (lock, cvar) = &rt.main_wakeup;
-        if let Ok(mut notified) = lock.lock() {
-            if !*notified && rt.main_queue.lock().unwrap().is_empty() {
-                if let Ok((mut g, _)) = cvar.wait_timeout(notified, sleep_budget) {
-                    *g = false;
-                }
-            } else {
-                *notified = false;
-            }
+        let sleep_budget = next_task
+            .into_iter()
+            .chain(next_swap)
+            .min()
+            .map_or(sleep_budget, |due| {
+                sleep_budget.min(due.saturating_duration_since(Instant::now()))
+            });
+        if !sleep_budget.is_zero() {
+            let notified = wakeup.lock().unwrap();
+            drop(cvar.wait_timeout_while(notified, sleep_budget, |pending| !*pending));
         }
     }
 
-    println!(
-        "[Runtime] Finished (exit_code={})",
-        rt.exit_code.load(Ordering::SeqCst)
-    );
+    exit_status(rt.exit_code.load(Ordering::SeqCst))
+}
+
+fn exit_status(code: i32) -> Result<()> {
+    if code != 0 {
+        return Err(wasmtime::format_err!("WebClient exited with status {code}"));
+    }
     Ok(())
 }
 
@@ -927,53 +982,48 @@ fn init_rbx_vfs(
         .get_typed_func::<(i32, i32), i32>(&mut *store, "rbx_fs_load_index")
         .ok();
 
-    let fsindex_path = rt.config.resources_dir.join("WebClient.fsindex.txt");
-    let fs_dir = &rt.config.fs_dir;
-    if let Some(ref load_fn) = load_index {
-        if let Ok(bytes) = std::fs::read(&fsindex_path) {
-            let ptr = instance_malloc(&mut *store, instance, true, bytes.len())?;
-            rt.memory.write_bytes(ptr, &bytes)?;
-            let indexed = load_fn.call(&mut *store, (ptr, bytes.len() as i32))?;
-            let _ = instance_free(&mut *store, instance, true, ptr);
-            println!(
-                "[VFS] Loaded {} (rbx_fs_load_index -> {indexed}, base={engine_base})",
-                fsindex_path.display()
-            );
-        } else if fs_dir.is_dir() {
-            let mut entries: Vec<(String, u64)> = Vec::new();
-            collect_vfs_entries(fs_dir, fs_dir, &mut entries)?;
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-            let mut idx_buf = String::from("rbxfsindex 1\n");
-            let mut prev = String::new();
-            for (path, size) in &entries {
-                let prefix_len = prev
-                    .bytes()
-                    .zip(path.bytes())
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                // Make sure prefix_len lands on UTF-8 char boundary
-                let mut safe_prefix = prefix_len;
-                while safe_prefix > 0 && !path.is_char_boundary(safe_prefix) {
-                    safe_prefix -= 1;
+    if let Some(load_index) = load_index {
+        let root = &rt.config.resources_dir;
+        let bytes = match std::fs::read(root.join(crate::version::INDEX)) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::read(root.join(crate::version::LEGACY_INDEX)) {
+                    Ok(data) => {
+                        let assets: Vec<crate::version::Asset> = serde_json::from_slice(&data)
+                            .map_err(|err| {
+                                wasmtime::format_err!("invalid WebClient metadata: {err}")
+                            })?;
+                        crate::version::encode_index(
+                            assets.iter().map(|asset| (asset.path.as_str(), asset.size)),
+                        )
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        let mut entries = Vec::new();
+                        let fs_dir = &rt.config.fs_dir;
+                        if fs_dir.is_dir() {
+                            collect_vfs_entries(fs_dir, fs_dir, &mut entries)?;
+                            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                        }
+                        crate::version::encode_index(
+                            entries.iter().map(|(path, size)| (path.as_str(), *size)),
+                        )
+                    }
+                    Err(err) => return Err(err.into()),
                 }
-                let suffix = &path[safe_prefix..];
-                idx_buf.push_str(&format!("{safe_prefix}\t{suffix}\t{size}\n"));
-                prev = path.clone();
             }
-            let bytes = idx_buf.as_bytes();
-            let ptr = instance_malloc(&mut *store, instance, true, bytes.len())?;
-            rt.memory.write_bytes(ptr, bytes)?;
-            let indexed = load_fn.call(&mut *store, (ptr, bytes.len() as i32))?;
-            let _ = instance_free(&mut *store, instance, true, ptr);
-            println!(
-                "[VFS] Indexed {} assets from {} (rbx_fs_load_index -> {indexed})",
-                entries.len(),
-                fs_dir.display()
-            );
-        } else {
-            eprintln!("[VFS] Warning: {} does not exist", fs_dir.display());
+            Err(err) => return Err(err.into()),
+        };
+        let len = i32::try_from(bytes.len())
+            .map_err(|_| wasmtime::format_err!("WebClient file index is too large"))?;
+        let ptr = instance_malloc(&mut *store, instance, true, bytes.len())?;
+        rt.memory.write_bytes(ptr, &bytes)?;
+        let indexed = load_index.call(&mut *store, (ptr, len));
+        let _ = instance_free(&mut *store, instance, true, ptr);
+        let indexed = indexed?;
+        if indexed < 0 {
+            return Err(wasmtime::format_err!("WebClient rejected its file index"));
         }
+        println!("[VFS] Indexed {indexed} assets");
     }
 
     if let Some(ref add_fn) = add_file {
@@ -996,17 +1046,14 @@ fn init_rbx_vfs(
     Ok(())
 }
 
-fn collect_vfs_entries(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<(String, u64)>,
-) -> Result<()> {
+fn collect_vfs_entries(root: &Path, dir: &Path, out: &mut Vec<(String, u64)>) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
             collect_vfs_entries(root, &path, out)?;
-        } else if path.is_file() {
+        } else if kind.is_file() {
             let rel = path.strip_prefix(root).unwrap_or(&path);
             let vfs_path = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
             let size = entry.metadata()?.len();
@@ -1048,7 +1095,13 @@ fn init_embind_player(
 ) -> Result<()> {
     let call_str = |store: &mut Store<StoreState>, name: &str, val: &str| {
         if has_function(rt, name) {
-            if let Err(e) = call_function(store, instance, rt, name, &[EmbindArg::String(val.to_owned())]) {
+            if let Err(e) = call_function(
+                store,
+                instance,
+                rt,
+                name,
+                &[EmbindArg::String(val.to_owned())],
+            ) {
                 eprintln!("[Embind] {name} failed: {e}");
             }
         }
@@ -1080,17 +1133,25 @@ fn init_embind_player(
     };
 
     if let Some(raw) = live_flags_raw {
-        if let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(&raw) {
+        if let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
             if let Some(serde_json::Value::Object(map)) = root.get("applicationSettings") {
-                println!("[Flags] Loaded {} live flags from WindowsWebClientApp", map.len());
+                println!(
+                    "[Flags] Loaded {} live flags from WindowsWebClientApp",
+                    map.len()
+                );
                 app_settings.extend(map.clone());
             }
         }
     }
 
-    let settings_path = rt.config.fs_dir.join("ClientSettings/ClientAppSettings.json");
+    let settings_path = rt
+        .config
+        .fs_dir
+        .join("ClientSettings/ClientAppSettings.json");
     if let Ok(raw) = std::fs::read_to_string(&settings_path) {
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
             app_settings.extend(map);
         }
     }
@@ -1101,25 +1162,19 @@ fn init_embind_player(
     );
     app_settings.insert(
         "FFlagWasmPreferWebGPU".into(),
-        serde_json::Value::String(if rt.config.enable_webgpu { "True" } else { "False" }.into()),
+        serde_json::Value::String(
+            if rt.config.enable_webgpu {
+                "True"
+            } else {
+                "False"
+            }
+            .into(),
+        ),
     );
     app_settings.insert(
         "FFlagHideCursorForNonMouseUsers".into(),
         serde_json::Value::String("False".into()),
     );
-    for k in [
-        "DFLogRbxTransportRnaExpConnection",
-        "DFLogRbxTransportClientLog",
-        "DFLogRbxTransportDummyClient",
-        "DFLogRbxTransportWasmRna",
-        "DFLogRbxTransportIntegration",
-        "DFLogNetworkClient",
-        "DFLogTransportParamsParser",
-        "DFLogPlayerConfigurer",
-        "FLogGameJoinUtil",
-    ] {
-        app_settings.insert(k.into(), serde_json::Value::String("12".into()));
-    }
 
     let flags_json = serde_json::json!({
         "applicationSettings": app_settings
@@ -1134,7 +1189,7 @@ fn init_embind_player(
         }
     }
 
-    let (rbx_locale, game_locale) = verify_auth_and_fetch_locales(rt);
+    let (rbx_locale, game_locale) = fetch_account_locales(rt);
     if has_function(rt, "set_account_locales") {
         let _ = call_function(
             &mut *store,
@@ -1180,51 +1235,20 @@ fn subdomain_url(base_url: &str, sub: &str, path: &str) -> String {
     format!("https://{new_host}{path}")
 }
 
-fn verify_auth_and_fetch_locales(rt: &Arc<RuntimeState>) -> (String, String) {
+fn fetch_account_locales(rt: &Arc<RuntimeState>) -> (String, String) {
     let Some(ref cookie) = rt.config.auth_cookie else {
         return ("en_us".into(), "en_us".into());
     };
-    let clean = normalize_roblosecurity(cookie);
-    if clean.is_empty() {
+    if !is_roblox_https(&rt.config.roblox_base_url) {
         return ("en_us".into(), "en_us".into());
     }
     let cookie_hdr = vec![
-        ("Cookie".to_owned(), format!(".ROBLOSECURITY={clean}")),
+        ("Cookie".to_owned(), format!(".ROBLOSECURITY={cookie}")),
         (
             "Origin".to_owned(),
             rt.config.roblox_base_url.trim_end_matches('/').to_owned(),
         ),
     ];
-
-    let auth_url = subdomain_url(&rt.config.roblox_base_url, "users", "/v1/users/authenticated");
-    match rt.http_backend.request(&HttpRequest {
-        method: "GET".into(),
-        url: auth_url,
-        headers: cookie_hdr.clone(),
-        body: None,
-        timeout_ms: 6000,
-    }) {
-        Ok(resp) if (200..300).contains(&resp.status) => {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&resp.body) {
-                let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
-                let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("unknown");
-                let disp = v
-                    .get("displayName")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or(name);
-                println!("[Auth] Authenticated as {disp} (@{name}, userId={id})");
-            }
-        }
-        Ok(resp) => {
-            eprintln!(
-                "[Auth] Warning: /v1/users/authenticated returned HTTP {} (cookie may be expired or invalid)",
-                resp.status
-            );
-        }
-        Err(e) => {
-            eprintln!("[Auth] Warning: auth check failed: {e}");
-        }
-    }
 
     let locale_url = subdomain_url(
         &rt.config.roblox_base_url,

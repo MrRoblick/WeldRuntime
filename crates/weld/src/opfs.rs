@@ -1,36 +1,69 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use wasmtime::{Caller, Linker, Result};
+use wasmtime::{Caller, ExternType, Linker, Module, Result};
 
 use crate::memory::{guest_free, guest_malloc};
 use crate::runtime::{OpfsCachedHandle, RuntimeState, StoreState};
 
 fn sanitize_opfs_name(name: &str) -> Option<String> {
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
-        return None;
-    }
-    Some(name.to_owned())
+    let host_file = [
+        "auth_cookie.txt",
+        "cookie.txt",
+        "roblosecurity.txt",
+        ".roblosecurity",
+        "flags_cache.json",
+        "ixp_settings.json",
+    ];
+    (crate::version::valid_path_component(name)
+        && !name.contains('/')
+        && !host_file.iter().any(|file| name.eq_ignore_ascii_case(file)))
+    .then(|| name.to_owned())
 }
 
 fn opfs_file_path(rt: &RuntimeState, name: &str) -> Option<PathBuf> {
+    if let Some((category, file)) = name.split_once('/') {
+        return Some(category_path(rt, category)?.join(sanitize_opfs_name(file)?));
+    }
     sanitize_opfs_name(name).map(|safe| rt.config.opfs_dir.join(safe))
 }
 
-pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
-    linker.func_wrap(
-        "env",
-        "rbx_opfs_install_helpers",
-        |caller: Caller<'_, StoreState>, max_entries: i32, keep_pct: i32| {
-            let rt = &caller.data().runtime;
-            {
-                let mut opfs = rt.opfs.lock().unwrap();
-                opfs.max_handles = max_entries;
-                opfs.keep_pct = keep_pct;
-            }
-            let _ = fs::create_dir_all(&rt.config.opfs_dir);
-        },
-    )?;
+fn category_path(rt: &RuntimeState, category: &str) -> Option<PathBuf> {
+    Some(
+        rt.config
+            .opfs_dir
+            .join("categories")
+            .join(sanitize_opfs_name(category)?),
+    )
+}
+
+fn install_helpers(caller: Caller<'_, StoreState>, max_entries: i32, keep_pct: i32) {
+    let rt = &caller.data().runtime;
+    let mut opfs = rt.opfs.lock().unwrap();
+    opfs.max_handles = max_entries;
+    opfs.keep_pct = keep_pct;
+}
+
+pub fn register(linker: &mut Linker<StoreState>, module: &Module) -> Result<()> {
+    let install = "rbx_opfs_install_helpers";
+    let categorized = module.imports().any(|import| {
+        import.module() == "env"
+            && import.name() == install
+            && matches!(import.ty(), ExternType::Func(func) if func.params().len() == 3)
+    });
+    if categorized {
+        linker.func_wrap(
+            "env",
+            install,
+            |caller: Caller<'_, StoreState>, max_entries: i32, keep_pct: i32, _: i32| {
+                install_helpers(caller, max_entries, keep_pct);
+            },
+        )?;
+    } else {
+        linker.func_wrap("env", install, install_helpers)?;
+    }
+    linker.func_wrap("env", "__asyncjs__rbx_opfs_delete_old_cache", || 1_i32)?;
+    linker.func_wrap("env", "__asyncjs__rbx_opfs_category_list", list_category)?;
 
     linker.func_wrap(
         "env",
@@ -49,13 +82,8 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
                 None
             };
             if file.is_some() || no_sync != 0 {
-                opfs.sync_handles.insert(
-                    name,
-                    OpfsCachedHandle {
-                        file,
-                        ref_count: 1,
-                    },
-                );
+                opfs.sync_handles
+                    .insert(name, OpfsCachedHandle { file, ref_count: 1 });
             }
             Ok(())
         },
@@ -145,9 +173,26 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
         "__asyncjs__rbx_opfs_clear",
         |caller: Caller<'_, StoreState>| -> i32 {
             let rt = &caller.data().runtime;
-            rt.opfs.lock().unwrap().sync_handles.clear();
-            let _ = fs::remove_dir_all(&rt.config.opfs_dir);
-            1
+            let mut opfs = rt.opfs.lock().unwrap();
+            opfs.sync_handles.clear();
+            let entries = match fs::read_dir(&rt.config.opfs_dir) {
+                Ok(entries) => entries,
+                Err(err) => return i32::from(err.kind() == std::io::ErrorKind::NotFound),
+            };
+            let cleared = entries.filter_map(std::result::Result::ok).all(|entry| {
+                if entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .and_then(sanitize_opfs_name)
+                        .is_some()
+                {
+                    fs::remove_file(entry.path()).is_ok()
+                } else {
+                    true
+                }
+            });
+            i32::from(cleared)
         },
     )?;
 
@@ -191,7 +236,9 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
             let Some(path) = opfs_file_path(rt, &name) else {
                 return Ok(0);
             };
-            if fs::create_dir_all(&rt.config.opfs_dir).is_err() {
+            if let Some(parent) = path.parent()
+                && fs::create_dir_all(parent).is_err()
+            {
                 return Ok(0);
             }
             let data = rt.memory.read_bytes(src_ptr, len as u32 as usize)?;
@@ -218,7 +265,6 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
             let rt = caller.data().runtime.clone();
             rt.memory.write_i32(out_len_ptr, 0)?;
             let name = rt.memory.read_cstr(name_ptr)?;
-            println!("[OPFS:get] {name}");
             let Some(path) = opfs_file_path(&rt, &name) else {
                 return Ok(0);
             };
@@ -297,7 +343,11 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
     linker.func_wrap(
         "env",
         "__asyncjs__rbx_opfs_get_buffer",
-        |caller: Caller<'_, StoreState>, name_ptr: i32, dst_ptr: i32, max_len: i32| -> Result<i32> {
+        |caller: Caller<'_, StoreState>,
+         name_ptr: i32,
+         dst_ptr: i32,
+         max_len: i32|
+         -> Result<i32> {
             let rt = &caller.data().runtime;
             if max_len <= 0 {
                 return Ok(0);
@@ -398,7 +448,10 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
     linker.func_wrap(
         "env",
         "__asyncjs__rbx_opfs_list",
-        |mut caller: Caller<'_, StoreState>, out_total_bytes_ptr: i32, out_count_ptr: i32| -> Result<i32> {
+        |mut caller: Caller<'_, StoreState>,
+         out_total_bytes_ptr: i32,
+         out_count_ptr: i32|
+         -> Result<i32> {
             opfs_list_impl(&mut caller, out_total_bytes_ptr, out_count_ptr, false)
         },
     )?;
@@ -406,12 +459,67 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
     linker.func_wrap(
         "env",
         "__asyncjs__rbx_opfs_list_sized",
-        |mut caller: Caller<'_, StoreState>, out_total_bytes_ptr: i32, out_count_ptr: i32| -> Result<i32> {
+        |mut caller: Caller<'_, StoreState>,
+         out_total_bytes_ptr: i32,
+         out_count_ptr: i32|
+         -> Result<i32> {
             opfs_list_impl(&mut caller, out_total_bytes_ptr, out_count_ptr, true)
         },
     )?;
 
     Ok(())
+}
+
+fn list_category(
+    mut caller: Caller<'_, StoreState>,
+    category: i32,
+    include_names: i32,
+    size_ptr: i32,
+    count_ptr: i32,
+) -> Result<i32> {
+    let rt = caller.data().runtime.clone();
+    let name = rt.memory.read_cstr(category)?;
+    rt.memory.write_f64(size_ptr, 0.0)?;
+    rt.memory.write_i32(count_ptr, 0)?;
+    let Some(path) = category_path(&rt, &name) else {
+        return Ok(0);
+    };
+    let Ok(entries) = fs::read_dir(path) else {
+        return Ok(0);
+    };
+    let mut size = 0;
+    let mut count = 0;
+    let mut keys = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.is_file()
+            && metadata.len() > 0
+            && let Some(file) = entry.file_name().to_str().and_then(sanitize_opfs_name)
+        {
+            size += metadata.len();
+            count += 1;
+            if include_names != 0 {
+                keys.push(format!("{name}/{file}"));
+            }
+        }
+    }
+    rt.memory.write_f64(size_ptr, size as f64)?;
+    rt.memory.write_i32(count_ptr, count)?;
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let keys = keys.join("\n");
+    let ptr = guest_malloc(&mut caller, keys.len() + 1)?;
+    if ptr == 0 || rt.memory.write_cstr(ptr, &keys, keys.len() + 1).is_err() {
+        if ptr != 0 {
+            let _ = guest_free(&mut caller, ptr);
+        }
+        rt.memory.write_i32(count_ptr, -1)?;
+        return Ok(0);
+    }
+    Ok(ptr)
 }
 
 fn opfs_list_impl(
@@ -436,6 +544,9 @@ fn opfs_list_impl(
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
+        if sanitize_opfs_name(&name).is_none() {
+            continue;
+        }
         total_size += meta.len();
         if with_size {
             items.push(format!("{}\t{}", meta.len(), name));
@@ -459,7 +570,8 @@ fn opfs_list_impl(
         let _ = guest_free(caller, ptr);
         return Ok(0);
     }
-    rt.memory.write_f64(out_total_bytes_ptr, total_size as f64)?;
+    rt.memory
+        .write_f64(out_total_bytes_ptr, total_size as f64)?;
     rt.memory.write_i32(out_count_ptr, items.len() as i32)?;
     Ok(ptr)
 }

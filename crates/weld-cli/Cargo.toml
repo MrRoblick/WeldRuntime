@@ -1,0 +1,14 @@
+[package]
+name = "weld-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "weld"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+weld = { path = "../weld" }

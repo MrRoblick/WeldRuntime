@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use wasmtime::{Engine, Instance, InstancePre};
 
 use crate::audio::{AudioMixMode, CpalAudioBackend};
@@ -140,6 +140,9 @@ pub enum PlatformInputEvent {
     Focus {
         focused: bool,
     },
+    VisibilityChanged {
+        visible: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -156,11 +159,7 @@ pub struct CompletedFetch {
 #[derive(Debug, Clone)]
 pub enum WorkerTask {
     CheckMailbox,
-    AsyncCall {
-        fn_idx: i32,
-        arg: i32,
-        due: Instant,
-    },
+    AsyncCall { fn_idx: i32, arg: i32, due: Instant },
     FetchComplete(CompletedFetch),
     RnaEvent(RnaCallbackEvent),
 }
@@ -186,6 +185,8 @@ pub enum MainThreadTask {
     },
     RnaEvent(RnaCallbackEvent),
     InputEvent(PlatformInputEvent),
+    TextEdit(crate::text_input::TextEdit),
+    FullscreenChanged(bool),
     AudioMix(AudioMixMode),
 }
 
@@ -250,21 +251,24 @@ pub struct PlatformState {
     pub device_pixel_ratio: f64,
     pub pointer_locked: bool,
     pub pointer_lock_dirty: bool,
+    pub toggle_fullscreen: bool,
     pub page_visible: bool,
     pub key_event_buf: i32,
     pub mouse_event_buf: i32,
     pub wheel_event_buf: i32,
     pub focus_event_buf: i32,
+    pub visibility_event_buf: i32,
     pub listeners: Vec<EventListener>,
     pub pending_resize: bool,
     pub last_pointer_type: String,
     pub keyboard_layout_status: i32,
     pub keyboard_layout_map: HashMap<String, String>,
-    pub text_input_kind: String,
-    pub text_value: String,
+    pub text_box: Option<crate::text_input::TextBox>,
     pub pending_text: Vec<u8>,
     pub wasm_stack_trace_limit: f64,
     pub crash_attributes: HashMap<String, String>,
+    pub visible: bool,
+    pub webtransport_probe_pending: bool,
     pub cursor_x: i32,
     pub cursor_y: i32,
     pub mouse_buttons: u16,
@@ -284,25 +288,52 @@ impl Default for PlatformState {
             device_pixel_ratio: 1.0,
             pointer_locked: false,
             pointer_lock_dirty: false,
+            toggle_fullscreen: false,
             page_visible: true,
             key_event_buf: 0,
             mouse_event_buf: 0,
             wheel_event_buf: 0,
             focus_event_buf: 0,
+            visibility_event_buf: 0,
             listeners: Vec::new(),
             pending_resize: false,
             last_pointer_type: "mouse".to_owned(),
             keyboard_layout_status: 1,
             keyboard_layout_map,
-            text_input_kind: String::new(),
-            text_value: String::new(),
+            text_box: None,
             pending_text: Vec::new(),
             wasm_stack_trace_limit: 10.0,
             crash_attributes: HashMap::new(),
+            visible: true,
+            webtransport_probe_pending: false,
             cursor_x: 0,
             cursor_y: 0,
             mouse_buttons: 0,
             modifiers: (false, false, false, false),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentMode {
+    Fifo,
+    FifoRelaxed,
+    Immediate,
+    Mailbox,
+}
+
+impl std::str::FromStr for PresentMode {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "fifo" => Ok(Self::Fifo),
+            "fiforelaxed" | "fifo-relaxed" => Ok(Self::FifoRelaxed),
+            "immediate" => Ok(Self::Immediate),
+            "mailbox" => Ok(Self::Mailbox),
+            _ => anyhow::bail!(
+                "invalid present mode {value:?}; expected Fifo, FifoRelaxed, Immediate or Mailbox"
+            ),
         }
     }
 }
@@ -314,6 +345,10 @@ pub struct RuntimeConfig {
     pub host_info: HashMap<String, String>,
     pub env_vars: Vec<(String, String)>,
     pub enable_webgpu: bool,
+    pub present_mode: Option<PresentMode>,
+    pub webgpu_timestamp_interval: u8,
+    pub wasm_inline: bool,
+    pub verbose: bool,
     pub enable_audio: bool,
     pub audio_worklet: bool,
     pub audio_volume: f32,
@@ -326,6 +361,14 @@ pub struct RuntimeConfig {
     pub channel: String,
     pub place_id: Option<u64>,
     pub auth_cookie: Option<String>,
+}
+
+impl RuntimeConfig {
+    /// Extract .ROBLOSECURITY from a raw value, cookie assignment, or Cookie header.
+    pub fn set_auth_cookie(&mut self, cookie: &str) {
+        let cookie = normalize_roblosecurity(cookie);
+        self.auth_cookie = (!cookie.is_empty()).then_some(cookie);
+    }
 }
 
 impl Default for RuntimeConfig {
@@ -353,28 +396,6 @@ impl Default for RuntimeConfig {
         host_info.insert("platform".into(), std::env::consts::OS.into());
         host_info.insert("architecture".into(), std::env::consts::ARCH.into());
 
-        let place_id = std::env::var("ROBLOX_PLACE_ID")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        let auth_cookie = std::env::var("ROBLOX_COOKIE")
-            .ok()
-            .or_else(|| std::fs::read_to_string("./.roblosecurity").ok())
-            .or_else(|| std::fs::read_to_string("./rbx-storage/auth_cookie.txt").ok())
-            .map(|s| normalize_roblosecurity(&s))
-            .filter(|s| !s.is_empty());
-        let roblox_base_url = std::env::var("ROBLOX_BASE_URL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "https://www.roblox.com/".into());
-        let engine_base_url = std::env::var("ROBLOX_ENGINE_BASE_URL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                "https://setup.rbxcdn.com/webclient/version-1ef59424f70d4932-RobloxWebClient"
-                    .into()
-            });
-        let channel = std::env::var("ROBLOX_CHANNEL").unwrap_or_default();
-
         Self {
             resources_dir: PathBuf::from("./resources"),
             fs_dir: PathBuf::from("./resources/fs"),
@@ -390,6 +411,10 @@ impl Default for RuntimeConfig {
                 ("_".into(), "./WebClient.wasm".into()),
             ],
             enable_webgpu: true,
+            present_mode: None,
+            webgpu_timestamp_interval: 4,
+            wasm_inline: false,
+            verbose: false,
             enable_audio: true,
             audio_worklet: true,
             audio_volume: 1.0,
@@ -397,11 +422,11 @@ impl Default for RuntimeConfig {
             width: 1280,
             height: 720,
             device_pixel_ratio: 1.0,
-            roblox_base_url,
-            engine_base_url,
-            channel,
-            place_id,
-            auth_cookie,
+            roblox_base_url: "https://www.roblox.com/".into(),
+            engine_base_url: String::new(),
+            channel: String::new(),
+            place_id: None,
+            auth_cookie: None,
         }
     }
 }
@@ -418,6 +443,7 @@ pub struct RuntimeState {
     pub keepalive_count: AtomicI32,
     pub should_exit: AtomicBool,
     pub exit_code: AtomicI32,
+    scheduled_exit: Mutex<Option<(Instant, String)>>,
     pub main_queue: Mutex<VecDeque<MainThreadTask>>,
     pub main_wakeup: (Mutex<bool>, Condvar),
     pub thread_mailboxes: Mutex<HashMap<i32, mpsc::Sender<WorkerTask>>>,
@@ -434,16 +460,72 @@ pub struct RuntimeState {
     pub next_ws_id: AtomicI32,
     pub rna_conns: Mutex<HashMap<u32, RnaConnEntry>>,
     pub platform: Mutex<PlatformState>,
+    pub frame_pacing: Mutex<Option<FramePacing>>,
 
     pub http_backend: Arc<dyn HttpBackend>,
     pub ws_backend: Arc<dyn WebSocketBackend>,
     pub rna_backend: Arc<dyn RnaBackend>,
     pub webgl_backend: Arc<dyn WebGlBackend>,
     pub webgpu_backend: Arc<dyn WebGpuBackend>,
+    pub(crate) web_client_abi: crate::em_asm::WebClientAbi,
     pub audio_backend: Arc<dyn AudioBackend>,
     pub audio_resumed: AtomicBool,
 
     pub rng_counter: AtomicU32,
+}
+
+pub const RAF_INTERVAL_MS: f64 = 1000.0 / 60.0;
+
+pub struct FramePacing {
+    pub ready: bool,
+    pub count: i32,
+    pub rafs_per_swap: i32,
+    pub adaptive: bool,
+    pub last_swap: Option<Instant>,
+}
+
+impl FramePacing {
+    fn next_swap_after(&self, now: Instant) -> Option<Instant> {
+        let interval = if self.adaptive {
+            Duration::from_secs_f64(
+                (f64::from(self.rafs_per_swap) - 0.5) * RAF_INTERVAL_MS / 1000.0,
+            )
+        } else {
+            Duration::from_millis(15)
+        };
+        self.last_swap
+            .and_then(|last_swap| last_swap.checked_add(interval))
+            .filter(|deadline| *deadline > now)
+    }
+}
+
+#[cfg(test)]
+mod frame_pacing_tests {
+    use super::*;
+
+    #[test]
+    fn ready_frames_wait_only_until_the_pacing_deadline() {
+        let now = Instant::now();
+        let mut pacing = FramePacing {
+            ready: true,
+            count: 0,
+            rafs_per_swap: 2,
+            adaptive: false,
+            last_swap: Some(now),
+        };
+
+        let fixed = now + Duration::from_millis(15);
+        assert_eq!(
+            pacing.next_swap_after(now + Duration::from_millis(8)),
+            Some(fixed)
+        );
+        assert_eq!(pacing.next_swap_after(fixed), None);
+
+        pacing.adaptive = true;
+        let adaptive = now + Duration::from_millis(25);
+        assert_eq!(pacing.next_swap_after(fixed), Some(adaptive));
+        assert_eq!(pacing.next_swap_after(adaptive), None);
+    }
 }
 
 impl RuntimeState {
@@ -452,6 +534,7 @@ impl RuntimeState {
         memory: SharedMem,
         mut config: RuntimeConfig,
         webgpu_backend: Option<Arc<dyn WebGpuBackend>>,
+        web_client_abi: crate::em_asm::WebClientAbi,
     ) -> Arc<Self> {
         let mut platform = PlatformState::default();
         platform.width = config.width;
@@ -501,6 +584,7 @@ impl RuntimeState {
             keepalive_count: AtomicI32::new(0),
             should_exit: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
+            scheduled_exit: Mutex::new(None),
             main_queue: Mutex::new(VecDeque::new()),
             main_wakeup: (Mutex::new(false), Condvar::new()),
             thread_mailboxes: Mutex::new(HashMap::new()),
@@ -515,11 +599,13 @@ impl RuntimeState {
             next_ws_id: AtomicI32::new(1),
             rna_conns: Mutex::new(HashMap::new()),
             platform: Mutex::new(platform),
+            frame_pacing: Mutex::new(None),
             http_backend: Arc::new(ReqwestHttpBackend::new()),
             ws_backend: ws_backend.clone(),
             rna_backend: rna_backend.clone(),
             webgl_backend: Arc::new(HeadlessWebGl::new()),
             webgpu_backend: gpu,
+            web_client_abi,
             audio_backend,
             audio_resumed: AtomicBool::new(false),
             rng_counter: AtomicU32::new(1),
@@ -534,6 +620,24 @@ impl RuntimeState {
 
     pub fn ms_since_start(&self) -> f64 {
         self.start_time.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// Presents a frame if due and returns the deadline of a ready frame still waiting.
+    pub fn swap_frame(&self, force: bool) -> Option<Instant> {
+        let mut pacing = self.frame_pacing.lock().unwrap();
+        let pacing = pacing.as_mut()?;
+        if !force && !pacing.ready {
+            return None;
+        }
+        let now = Instant::now();
+        if !force && let Some(deadline) = pacing.next_swap_after(now) {
+            return Some(deadline);
+        }
+        self.webgpu_backend.swap_frame();
+        pacing.count = pacing.count.wrapping_add(1);
+        pacing.ready = false;
+        pacing.last_swap = Some(now);
+        None
     }
 
     #[allow(dead_code)]
@@ -566,6 +670,39 @@ impl RuntimeState {
 
     pub fn push_main_task(&self, task: MainThreadTask) {
         self.main_queue.lock().unwrap().push_back(task);
+        self.wake_main();
+    }
+
+    pub fn stop(&self) {
+        self.should_exit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.wake_main();
+    }
+
+    pub fn schedule_exit(&self, reason: String, delay: std::time::Duration) {
+        let deadline = Instant::now() + delay;
+        let mut pending = self.scheduled_exit.lock().unwrap();
+        if pending
+            .as_ref()
+            .is_none_or(|(previous, _)| deadline < *previous)
+        {
+            *pending = Some((deadline, reason));
+        }
+    }
+
+    pub fn poll_scheduled_exit(&self) {
+        let mut pending = self.scheduled_exit.lock().unwrap();
+        if pending
+            .as_ref()
+            .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
+            && let Some((_, reason)) = pending.take()
+        {
+            println!("[Roblox] Game exit: {reason}");
+            self.stop();
+        }
+    }
+
+    fn wake_main(&self) {
         let (lock, cvar) = &self.main_wakeup;
         if let Ok(mut notified) = lock.lock() {
             *notified = true;
@@ -582,7 +719,9 @@ impl RuntimeState {
     }
 
     pub fn push_rna_event(&self, owner_thread: i32, ev: RnaCallbackEvent) {
-        let main_ptr = self.main_pthread_ptr.load(std::sync::atomic::Ordering::SeqCst);
+        let main_ptr = self
+            .main_pthread_ptr
+            .load(std::sync::atomic::Ordering::SeqCst);
         if owner_thread != 0
             && owner_thread != main_ptr
             && self.push_worker_task(owner_thread, WorkerTask::RnaEvent(ev.clone()))

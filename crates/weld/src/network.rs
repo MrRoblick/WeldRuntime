@@ -1,11 +1,12 @@
 use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
 use wasmtime::{AsContextMut, Caller, Instance, Linker, Ref, Result};
 
-use crate::backends::{HttpRequest, HttpResponse, RnaConnectParams, normalize_roblosecurity};
+use crate::backends::{
+    HttpRequest, HttpResponse, RnaConnectParams, is_roblox_https, normalize_roblosecurity,
+};
 use crate::memory::{
     get_caller_instance, guest_free, guest_malloc, instance_malloc, instance_realloc,
 };
@@ -25,7 +26,6 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
 
             if let Some(local_bytes) = try_read_local_asset(rt, &url) {
                 if local_bytes.len() == expected {
-                    println!("[FS:Local] {url} ({expected} bytes)");
                     rt.memory.write_bytes(dst_ptr, &local_bytes)?;
                     return Ok(0);
                 }
@@ -41,7 +41,6 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
                 return Ok(-1);
             };
 
-            println!("[FS:CDN] {fetch_url} (expected={expected})");
             let req = HttpRequest {
                 method: "GET".into(),
                 url: fetch_url.clone(),
@@ -348,11 +347,11 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
         "env",
         "rbx_wasm_rna_receive_ring_consumed_js",
         |caller: Caller<'_, StoreState>, conn_id: i32, kind: i32, stream_id: i32| {
-            caller
-                .data()
-                .runtime
-                .rna_backend
-                .receive_ring_consumed(conn_id as u32, kind, stream_id);
+            caller.data().runtime.rna_backend.receive_ring_consumed(
+                conn_id as u32,
+                kind,
+                stream_id,
+            );
         },
     )?;
 
@@ -368,8 +367,7 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
          -> Result<()> {
             let rt = &caller.data().runtime;
             let bytes = rt.memory.read_bytes(ptr, len.max(0) as usize)?;
-            rt.rna_backend
-                .send_datagram(conn_id as u32, &bytes, hi, lo);
+            rt.rna_backend.send_datagram(conn_id as u32, &bytes, hi, lo);
             Ok(())
         },
     )?;
@@ -402,7 +400,7 @@ pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
 fn vfs_relative_path<'a>(rt: &RuntimeState, url: &'a str) -> Option<&'a str> {
     let base = rt.config.engine_base_url.trim_end_matches('/');
     let rel = if !base.is_empty() {
-        if let Some(stripped) = url.strip_prefix(base) {
+        if let Some(stripped) = url.strip_prefix(base).and_then(|s| s.strip_prefix('/')) {
             stripped
         } else if url.contains("://") {
             return None;
@@ -415,11 +413,7 @@ fn vfs_relative_path<'a>(rt: &RuntimeState, url: &'a str) -> Option<&'a str> {
         url
     };
     let clean = rel.trim_start_matches("./").trim_start_matches('/');
-    if clean.is_empty()
-        || clean
-            .split(['/', '\\'])
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
+    if clean.is_empty() || !clean.split('/').all(crate::version::valid_path_component) {
         return None;
     }
     Some(clean)
@@ -449,16 +443,10 @@ fn cache_local_asset(rt: &RuntimeState, url: &str, bytes: &[u8]) {
 }
 
 fn try_read_local_asset(rt: &RuntimeState, url: &str) -> Option<Vec<u8>> {
-    if let Some(path_str) = url.strip_prefix("file://") {
-        return fs::read(path_str).ok();
-    }
     let clean = vfs_relative_path(rt, url)?;
-    let fs_candidate = PathBuf::from(&rt.config.fs_dir).join(clean);
-    if let Ok(bytes) = fs::read(&fs_candidate) {
-        return Some(bytes);
-    }
-    let res_candidate = PathBuf::from(&rt.config.resources_dir).join(clean);
-    fs::read(res_candidate).ok()
+    fs::read(rt.config.fs_dir.join(clean))
+        .or_else(|_| fs::read(rt.config.resources_dir.join(clean)))
+        .ok()
 }
 
 fn format_headers(headers: &[(String, String)]) -> String {
@@ -538,17 +526,27 @@ fn start_fetch_impl(caller: &mut Caller<'_, StoreState>, fetch_ptr: i32) -> Resu
         }
     }
 
-    if url.contains("roblox.com") || url.contains("robloxlabs.com") {
+    if is_roblox_https(&url) {
         let origin = rt.config.roblox_base_url.trim_end_matches('/').to_owned();
-        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("origin")) {
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("origin"))
+        {
             headers.push(("Origin".into(), origin));
         }
-        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("referer")) {
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("referer"))
+        {
             headers.push(("Referer".into(), rt.config.roblox_base_url.clone()));
         }
         if let Some(ref cookie) = rt.config.auth_cookie {
             let clean = normalize_roblosecurity(cookie);
-            if !clean.is_empty() && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+            if !clean.is_empty()
+                && !headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            {
                 headers.push(("Cookie".into(), format!(".ROBLOSECURITY={clean}")));
             }
         }
@@ -654,7 +652,9 @@ fn start_fetch_impl(caller: &mut Caller<'_, StoreState>, fetch_ptr: i32) -> Resu
                     load_to_mem,
                     result: res,
                 };
-                if is_main || !rt_bg.push_worker_task(pthread_ptr, WorkerTask::FetchComplete(done.clone())) {
+                if is_main
+                    || !rt_bg.push_worker_task(pthread_ptr, WorkerTask::FetchComplete(done.clone()))
+                {
                     rt_bg.push_main_task(MainThreadTask::FetchComplete(done));
                 }
             })
@@ -726,7 +726,8 @@ pub fn deliver_completed_fetch(
             rt.memory.write_u64(fetch_ptr + 32, total as u64)?;
             rt.memory.write_u16(fetch_ptr + 40, 4)?;
             rt.memory.write_u16(fetch_ptr + 42, resp.status)?;
-            rt.memory.write_cstr(fetch_ptr + 44, &resp.status_text, 64)?;
+            rt.memory
+                .write_cstr(fetch_ptr + 44, &resp.status_text, 64)?;
 
             let url_bytes = resp.final_url.as_bytes();
             let resp_url_ptr = instance_malloc(&mut store, inst, is_main, url_bytes.len() + 1)?;
@@ -842,12 +843,7 @@ pub fn ws_delete_impl(caller: &mut Caller<'_, StoreState>, ws_id: i32) -> Result
     }
 }
 
-pub fn ws_close_impl(
-    rt: &RuntimeState,
-    ws_id: i32,
-    code: i32,
-    reason_ptr: i32,
-) -> Result<i32> {
+pub fn ws_close_impl(rt: &RuntimeState, ws_id: i32, code: i32, reason_ptr: i32) -> Result<i32> {
     if !rt.websockets.lock().unwrap().contains_key(&ws_id) {
         return Ok(-3);
     }
@@ -856,17 +852,10 @@ pub fn ws_close_impl(
     } else {
         None
     };
-    Ok(rt
-        .ws_backend
-        .close(ws_id, code as u16, reason.as_deref()))
+    Ok(rt.ws_backend.close(ws_id, code as u16, reason.as_deref()))
 }
 
-pub fn ws_send_binary_impl(
-    rt: &RuntimeState,
-    ws_id: i32,
-    data_ptr: i32,
-    len: i32,
-) -> Result<i32> {
+pub fn ws_send_binary_impl(rt: &RuntimeState, ws_id: i32, data_ptr: i32, len: i32) -> Result<i32> {
     if !rt.websockets.lock().unwrap().contains_key(&ws_id) {
         return Ok(-3);
     }

@@ -25,8 +25,67 @@ fn call_emwgpu_create(caller: &mut Caller<'_, StoreState>, export_name: &str) ->
 }
 
 pub fn register(linker: &mut Linker<StoreState>) -> Result<()> {
+    register_webcodecs_fallback(linker)?;
     register_webgl(linker)?;
     register_webgpu(linker)?;
+    Ok(())
+}
+
+fn register_webcodecs_fallback(linker: &mut Linker<StoreState>) -> Result<()> {
+    // The browser's no-VideoDecoder path reports unsupported at config check.
+    linker.func_wrap("env", "rbxWebCodecsBeginConfig", || 1_i32)?;
+    linker.func_wrap(
+        "env",
+        "rbxWebCodecsCheckConfigSupport",
+        |caller: Caller<'_, StoreState>, _: i32, result: i32| {
+            caller.data().runtime.memory.atomic_store_i32(result, -1)
+        },
+    )?;
+    for name in [
+        "rbxWebCodecsCloseFrame",
+        "rbxWebCodecsDestroy",
+        "rbxWebCodecsFlush",
+        "rbxWebCodecsReset",
+    ] {
+        linker.func_wrap("env", name, |_: i32| {})?;
+    }
+    linker.func_wrap("env", "rbxWebCodecsCreate", |_: i32| 0_i32)?;
+    linker.func_wrap(
+        "env",
+        "rbxWebCodecsStatus",
+        |caller: Caller<'_, StoreState>, _: i32, queue: i32| -> Result<i32> {
+            caller.data().runtime.memory.write_i32(queue, 0)?;
+            Ok(1)
+        },
+    )?;
+    linker.func_wrap(
+        "env",
+        "rbxWebCodecsSetVideoDecoderConfig",
+        |_: i32, _: i32, _: i32, _: i32, _: i32, _: i32| {},
+    )?;
+    linker.func_wrap(
+        "env",
+        "rbxWebCodecsDecode",
+        |_: i32, _: i32, _: i32, _: i32, _: i32, _: f64, _: i32, _: i32| {},
+    )?;
+    linker.func_wrap(
+        "env",
+        "rbxWebCodecsTakeVideoFrame",
+        |_: i32, _: i32, _: i32, _: i32, _: i32| 0_i32,
+    )?;
+    linker.func_wrap(
+        "env",
+        "rbxTexSubImage2DWebCodecsFrame",
+        |_: i32, _: i32, _: i32, _: i32| 0_i32,
+    )?;
+    for name in ["rbxGetWebCodecsFrameSizeGL", "rbxGetWebCodecsFrameSizeWgpu"] {
+        linker.func_wrap("env", name, |_: i32, _: i32, _: i32| 0_i32)?;
+    }
+    linker.func_wrap(
+        "env",
+        "rbxCopyWebCodecsFrameToTexture",
+        |_: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32| 0_i32,
+    )?;
     Ok(())
 }
 
@@ -148,9 +207,13 @@ fn register_webgl(linker: &mut Linker<StoreState>) -> Result<()> {
         },
     )?;
 
-    linker.func_wrap("env", "glCreateProgram", |caller: Caller<'_, StoreState>| -> i32 {
-        caller.data().runtime.webgl_backend.next_object_id()
-    })?;
+    linker.func_wrap(
+        "env",
+        "glCreateProgram",
+        |caller: Caller<'_, StoreState>| -> i32 {
+            caller.data().runtime.webgl_backend.next_object_id()
+        },
+    )?;
     linker.func_wrap(
         "env",
         "glCreateShader",
@@ -173,9 +236,11 @@ fn register_webgl(linker: &mut Linker<StoreState>) -> Result<()> {
     linker.func_wrap("env", "glCheckFramebufferStatus", |_target: i32| -> i32 {
         0x8CD5
     })?;
-    linker.func_wrap("env", "glGetError", |caller: Caller<'_, StoreState>| -> i32 {
-        caller.data().runtime.webgl_backend.get_error()
-    })?;
+    linker.func_wrap(
+        "env",
+        "glGetError",
+        |caller: Caller<'_, StoreState>| -> i32 { caller.data().runtime.webgl_backend.get_error() },
+    )?;
 
     linker.func_wrap(
         "env",
@@ -287,7 +352,12 @@ fn register_webgl(linker: &mut Linker<StoreState>) -> Result<()> {
     linker.func_wrap(
         "env",
         "glGetShaderInfoLog",
-        |caller: Caller<'_, StoreState>, _s: i32, max_len: i32, len_ptr: i32, buf_ptr: i32| -> Result<()> {
+        |caller: Caller<'_, StoreState>,
+         _s: i32,
+         max_len: i32,
+         len_ptr: i32,
+         buf_ptr: i32|
+         -> Result<()> {
             let m = &caller.data().runtime.memory;
             if max_len > 0 && buf_ptr != 0 {
                 m.write_u8(buf_ptr, 0)?;
@@ -302,7 +372,12 @@ fn register_webgl(linker: &mut Linker<StoreState>) -> Result<()> {
     linker.func_wrap(
         "env",
         "glGetProgramInfoLog",
-        |caller: Caller<'_, StoreState>, _p: i32, max_len: i32, len_ptr: i32, buf_ptr: i32| -> Result<()> {
+        |caller: Caller<'_, StoreState>,
+         _p: i32,
+         max_len: i32,
+         len_ptr: i32,
+         buf_ptr: i32|
+         -> Result<()> {
             let m = &caller.data().runtime.memory;
             if max_len > 0 && buf_ptr != 0 {
                 m.write_u8(buf_ptr, 0)?;
@@ -314,13 +389,26 @@ fn register_webgl(linker: &mut Linker<StoreState>) -> Result<()> {
         },
     )?;
 
-    linker.func_wrap("env", "glGetUniformLocation", |_program: i32, _name_ptr: i32| -> i32 { -1 })?;
-    linker.func_wrap("env", "glGetUniformBlockIndex", |_program: i32, _name_ptr: i32| -> i32 { 0 })?;
+    linker.func_wrap(
+        "env",
+        "glGetUniformLocation",
+        |_program: i32, _name_ptr: i32| -> i32 { -1 },
+    )?;
+    linker.func_wrap(
+        "env",
+        "glGetUniformBlockIndex",
+        |_program: i32, _name_ptr: i32| -> i32 { 0 },
+    )?;
 
     linker.func_wrap(
         "env",
         "glGetActiveUniformBlockiv",
-        |caller: Caller<'_, StoreState>, _p: i32, _idx: i32, pname: i32, out_ptr: i32| -> Result<()> {
+        |caller: Caller<'_, StoreState>,
+         _p: i32,
+         _idx: i32,
+         pname: i32,
+         out_ptr: i32|
+         -> Result<()> {
             if out_ptr == 0 {
                 return Ok(());
             }
@@ -503,6 +591,39 @@ fn register_webgl(linker: &mut Linker<StoreState>) -> Result<()> {
 fn register_webgpu(linker: &mut Linker<StoreState>) -> Result<()> {
     linker.func_wrap(
         "env",
+        "wgpuDeviceGetAdapterInfo",
+        |mut caller: Caller<'_, StoreState>, _: i32, info: i32| -> Result<i32> {
+            let rt = caller.data().runtime.clone();
+            let (vendor, renderer) = rt.webgpu_backend.adapter_names();
+            let strings = [
+                (4, vendor.as_str()),
+                (12, ""),
+                (20, ""),
+                (28, renderer.as_str()),
+            ];
+            let mut ptr = guest_malloc(&mut caller, vendor.len() + renderer.len() + 1)?;
+            for (offset, value) in strings {
+                rt.memory.write_i32(info + offset, ptr)?;
+                rt.memory.write_u32(info + offset + 4, value.len() as u32)?;
+                rt.memory.write_bytes(ptr, value.as_bytes())?;
+                ptr += value.len() as i32;
+            }
+            rt.memory.write_u8(ptr, 0)?;
+            rt.memory.write_u32(info + 36, 2)?; // WebGPU backend
+            rt.memory.write_u32(info + 40, 4)?; // unknown adapter class
+            for offset in [44, 48, 52, 56] {
+                rt.memory.write_u32(info + offset, 0)?;
+            }
+            let next = rt.memory.read_i32(info)?;
+            if next != 0 && rt.memory.read_u32(next + 4)? == 327739 {
+                rt.memory.write_u32(next + 8, 0)?;
+                rt.memory.write_u32(next + 12, 0)?;
+            }
+            Ok(1)
+        },
+    )?;
+    linker.func_wrap(
+        "env",
         "emscripten_webgpu_get_device",
         |mut caller: Caller<'_, StoreState>| -> Result<i32> {
             let rt = caller.data().runtime.clone();
@@ -513,14 +634,14 @@ fn register_webgpu(linker: &mut Linker<StoreState>) -> Result<()> {
                 let create_dev = get_export_func(&mut caller, "emwgpuCreateDevice")?
                     .typed::<(i32, i32), i32>(&caller)?;
                 let dev = create_dev.call(&mut caller, (0, queue_id))?;
-                let add_ref = get_export_func(&mut caller, "wgpuDeviceAddRef")?
-                    .typed::<i32, ()>(&caller)?;
+                let add_ref =
+                    get_export_func(&mut caller, "wgpuDeviceAddRef")?.typed::<i32, ()>(&caller)?;
                 add_ref.call(&mut caller, dev)?;
                 rt.webgpu_backend.set_device(dev, queue_id);
                 dev
             };
-            let add_ref = get_export_func(&mut caller, "wgpuDeviceAddRef")?
-                .typed::<i32, ()>(&caller)?;
+            let add_ref =
+                get_export_func(&mut caller, "wgpuDeviceAddRef")?.typed::<i32, ()>(&caller)?;
             add_ref.call(&mut caller, device_id)?;
             Ok(device_id)
         },
@@ -534,7 +655,20 @@ fn register_webgpu(linker: &mut Linker<StoreState>) -> Result<()> {
         },
     )?;
 
-    linker.func_wrap("env", "getWebGpuTimestampInterval", || -> i32 { 4 })?;
+    linker.func_wrap(
+        "env",
+        "getWebGpuTimestampInterval",
+        |caller: Caller<'_, StoreState>| -> i32 {
+            i32::from(
+                caller
+                    .data()
+                    .runtime
+                    .config
+                    .webgpu_timestamp_interval
+                    .clamp(1, 120),
+            )
+        },
+    )?;
 
     linker.func_wrap(
         "env",
@@ -565,7 +699,11 @@ fn register_webgpu(linker: &mut Linker<StoreState>) -> Result<()> {
     linker.func_wrap(
         "env",
         "emwgpuDeviceCreateBuffer",
-        |mut caller: Caller<'_, StoreState>, _dev: i32, desc_ptr: i32, out_id: i32| -> Result<i32> {
+        |mut caller: Caller<'_, StoreState>,
+         _dev: i32,
+         desc_ptr: i32,
+         out_id: i32|
+         -> Result<i32> {
             let rt = caller.data().runtime.clone();
             let usage = rt.memory.read_u32(desc_ptr + 16)?;
             let size = rt.memory.read_u64(desc_ptr + 24)?;
@@ -576,13 +714,7 @@ fn register_webgpu(linker: &mut Linker<StoreState>) -> Result<()> {
                 0
             };
             let ok = rt.webgpu_backend.create_buffer(
-                &rt.memory,
-                out_id,
-                desc_ptr,
-                size,
-                usage,
-                mapped,
-                mapped_ptr,
+                &rt.memory, out_id, desc_ptr, size, usage, mapped, mapped_ptr,
             )?;
             Ok(i32::from(ok))
         },
@@ -648,14 +780,9 @@ fn register_webgpu(linker: &mut Linker<StoreState>) -> Result<()> {
             } else {
                 0
             };
-            let status = rt.webgpu_backend.map_async(
-                &rt.memory,
-                buf_id,
-                mode,
-                offset,
-                size,
-                mapped_ptr,
-            )?;
+            let status = rt
+                .webgpu_backend
+                .map_async(&rt.memory, buf_id, mode, offset, size, mapped_ptr)?;
             let cb = get_export_func(&mut caller, "emwgpuOnMapAsyncCompleted")?
                 .typed::<(f64, i32, i32), ()>(&caller)?;
             cb.call(&mut caller, (future_id as f64, status, 0))
@@ -694,13 +821,12 @@ fn register_webgpu(linker: &mut Linker<StoreState>) -> Result<()> {
          struct_ptr: i32|
          -> Result<()> {
             let rt = caller.data().runtime.clone();
-            let status = rt.webgpu_backend.get_shader_compilation_info(
-                &rt.memory,
-                module_id,
-                struct_ptr,
-            )?;
-            let cb = get_export_func(&mut caller, "emwgpuOnCompilationInfoCompleted")?
-                .typed::<(f64, i32, i32), ()>(&caller)?;
+            let status = rt
+                .webgpu_backend
+                .get_shader_compilation_info(&rt.memory, module_id, struct_ptr)?;
+            let cb =
+                get_export_func(&mut caller, "emwgpuOnCompilationInfoCompleted")?
+                    .typed::<(f64, i32, i32), ()>(&caller)?;
             cb.call(&mut caller, (future_id as f64, status, struct_ptr))
         },
     )?;
@@ -989,11 +1115,10 @@ fn register_webgpu(linker: &mut Linker<StoreState>) -> Result<()> {
         "env",
         "presentBrowserFrame",
         |caller: Caller<'_, StoreState>, dev: i32, tex: i32, cmd: i32| {
-            caller
-                .data()
-                .runtime
-                .webgpu_backend
-                .present_browser_frame(dev, tex, cmd);
+            let rt = &caller.data().runtime;
+            let pacing = rt.frame_pacing.lock().unwrap();
+            rt.webgpu_backend
+                .present_browser_frame(dev, tex, cmd, pacing.is_some());
         },
     )?;
 
@@ -1038,25 +1163,12 @@ fn register_webgpu(linker: &mut Linker<StoreState>) -> Result<()> {
     linker.func_wrap(
         "env",
         "wgpuCommandEncoderCopyBufferToBuffer",
-        |caller: Caller<'_, StoreState>,
-         enc: i32,
-         s: i32,
-         so: i64,
-         d: i32,
-         dst_o: i64,
-         sz: i64| {
+        |caller: Caller<'_, StoreState>, enc: i32, s: i32, so: i64, d: i32, dst_o: i64, sz: i64| {
             caller
                 .data()
                 .runtime
                 .webgpu_backend
-                .encoder_copy_buffer_to_buffer(
-                    enc,
-                    s,
-                    so as u64,
-                    d,
-                    dst_o as u64,
-                    sz as u64,
-                );
+                .encoder_copy_buffer_to_buffer(enc, s, so as u64, d, dst_o as u64, sz as u64);
         },
     )?;
     linker.func_wrap(
@@ -1073,14 +1185,7 @@ fn register_webgpu(linker: &mut Linker<StoreState>) -> Result<()> {
                 .data()
                 .runtime
                 .webgpu_backend
-                .encoder_resolve_query_set(
-                    enc,
-                    qs,
-                    first as u32,
-                    count as u32,
-                    dst,
-                    off as u64,
-                );
+                .encoder_resolve_query_set(enc, qs, first as u32, count as u32, dst, off as u64);
         },
     )?;
 
@@ -1109,7 +1214,13 @@ fn register_webgpu(linker: &mut Linker<StoreState>) -> Result<()> {
     linker.func_wrap(
         "env",
         "wgpuComputePassEncoderSetBindGroup",
-        |caller: Caller<'_, StoreState>, p: i32, i: i32, g: i32, dc: i32, do_ptr: i32| -> Result<()> {
+        |caller: Caller<'_, StoreState>,
+         p: i32,
+         i: i32,
+         g: i32,
+         dc: i32,
+         do_ptr: i32|
+         -> Result<()> {
             let rt = &caller.data().runtime;
             rt.webgpu_backend.compute_pass_set_bind_group(
                 &rt.memory,
@@ -1190,7 +1301,13 @@ fn register_webgpu(linker: &mut Linker<StoreState>) -> Result<()> {
     linker.func_wrap(
         "env",
         "wgpuRenderPassEncoderSetBindGroup",
-        |caller: Caller<'_, StoreState>, p: i32, i: i32, g: i32, dc: i32, do_ptr: i32| -> Result<()> {
+        |caller: Caller<'_, StoreState>,
+         p: i32,
+         i: i32,
+         g: i32,
+         dc: i32,
+         do_ptr: i32|
+         -> Result<()> {
             let rt = &caller.data().runtime;
             rt.webgpu_backend.render_pass_set_bind_group(
                 &rt.memory,
@@ -1206,13 +1323,11 @@ fn register_webgpu(linker: &mut Linker<StoreState>) -> Result<()> {
         "env",
         "wgpuRenderPassEncoderDraw",
         |caller: Caller<'_, StoreState>, p: i32, vc: i32, ic: i32, fv: i32, fi: i32| {
-            caller.data().runtime.webgpu_backend.render_pass_draw(
-                p,
-                vc as u32,
-                ic as u32,
-                fv as u32,
-                fi as u32,
-            );
+            caller
+                .data()
+                .runtime
+                .webgpu_backend
+                .render_pass_draw(p, vc as u32, ic as u32, fv as u32, fi as u32);
         },
     )?;
     linker.func_wrap(
@@ -1240,13 +1355,7 @@ fn register_webgpu(linker: &mut Linker<StoreState>) -> Result<()> {
     linker.func_wrap(
         "env",
         "wgpuRenderPassEncoderDrawIndexed",
-        |caller: Caller<'_, StoreState>,
-         p: i32,
-         ic: i32,
-         inc: i32,
-         fi: i32,
-         bv: i32,
-         fin: i32| {
+        |caller: Caller<'_, StoreState>, p: i32, ic: i32, inc: i32, fi: i32, bv: i32, fin: i32| {
             caller
                 .data()
                 .runtime

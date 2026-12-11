@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -86,13 +87,11 @@ impl ReqwestHttpBackend {
             builder = builder.body(body.clone());
         }
 
-        let resp = builder.send().map_err(|e| format!("HTTP request failed: {e}"))?;
+        let resp = builder
+            .send()
+            .map_err(|e| format!("HTTP request failed: {e}"))?;
         let status = resp.status().as_u16();
-        let status_text = resp
-            .status()
-            .canonical_reason()
-            .unwrap_or("")
-            .to_owned();
+        let status_text = resp.status().canonical_reason().unwrap_or("").to_owned();
         let final_url = resp.url().to_string();
         let mut headers = Vec::new();
         for (k, v) in resp.headers() {
@@ -117,9 +116,9 @@ impl ReqwestHttpBackend {
 
 impl HttpBackend for ReqwestHttpBackend {
     fn request(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
-        let is_rbx = req.url.contains("roblox.com") || req.url.contains("robloxlabs.com");
-        let is_mutating = !req.method.eq_ignore_ascii_case("GET")
-            && !req.method.eq_ignore_ascii_case("HEAD");
+        let is_rbx = is_roblox_https(&req.url);
+        let is_mutating =
+            !req.method.eq_ignore_ascii_case("GET") && !req.method.eq_ignore_ascii_case("HEAD");
         let cached_csrf = if is_rbx && is_mutating {
             self.csrf_token.lock().unwrap().clone()
         } else {
@@ -221,7 +220,11 @@ impl WebSocketBackend for TokioWebSocketBackend {
         let protos = protocols.to_vec();
         let extra_headers = if let Some(ref w) = weak_rt {
             if let Some(rt) = w.upgrade() {
-                build_roblox_ws_headers(&parsed.host, &rt.config.roblox_base_url, rt.config.auth_cookie.as_deref())
+                build_roblox_ws_headers(
+                    &parsed.host,
+                    &rt.config.roblox_base_url,
+                    rt.config.auth_cookie.as_deref(),
+                )
             } else {
                 Vec::new()
             }
@@ -330,12 +333,73 @@ fn parse_ws_url(url: &str) -> Result<ParsedWsUrl, String> {
 }
 
 pub fn normalize_roblosecurity(raw: &str) -> String {
-    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
-    if let Some(rest) = trimmed.strip_prefix(".ROBLOSECURITY=") {
-        rest.split(';').next().unwrap_or(rest).trim().to_owned()
+    let raw = raw.trim_start_matches('\u{feff}').trim();
+    let raw = raw.trim_matches(['"', '\'']).trim();
+    let header = raw
+        .split_once(':')
+        .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"));
+    let pairs = header.map_or(raw, |(_, value)| value);
+    let value = if let Some(value) = pairs.split(';').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name.trim() == ".ROBLOSECURITY").then_some(value)
+    }) {
+        value
+    } else if header.is_none()
+        && (raw.starts_with("_|WARNING:") || !raw.trim_end_matches('=').contains([';', '=']))
+    {
+        raw
     } else {
-        trimmed.to_owned()
+        return String::new();
+    };
+    let value = value.trim().trim_matches(['"', '\'']);
+    if value
+        .bytes()
+        .all(|byte| matches!(byte, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E))
+    {
+        value.to_owned()
+    } else {
+        String::new()
     }
+}
+
+#[cfg(test)]
+mod cookie_tests {
+    use super::normalize_roblosecurity;
+
+    #[test]
+    fn reads_only_roblosecurity_from_cookie_data() {
+        for input in [
+            "test-token",
+            "\u{feff}.ROBLOSECURITY=test-token\r\n",
+            "Cookie: other=one; .ROBLOSECURITY=\"test-token\"; last=two",
+        ] {
+            assert_eq!(normalize_roblosecurity(input), "test-token");
+        }
+        assert_eq!(normalize_roblosecurity("test-token=="), "test-token==");
+        for input in [
+            "Cookie: other=one",
+            "other=one",
+            ".ROBLOSECURITY=",
+            "test\r\nvalue",
+        ] {
+            assert!(normalize_roblosecurity(input).is_empty());
+        }
+    }
+}
+
+fn is_roblox_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    ["roblox.com", "robloxlabs.com"].into_iter().any(|domain| {
+        host == domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|base| base.ends_with('.'))
+    })
+}
+
+pub fn is_roblox_https(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some_and(is_roblox_host))
 }
 
 fn build_roblox_ws_headers(
@@ -344,10 +408,7 @@ fn build_roblox_ws_headers(
     auth_cookie: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut hdrs = vec![("User-Agent".to_owned(), BROWSER_USER_AGENT.to_owned())];
-    let is_rbx = host.ends_with(".roblox.com")
-        || host == "roblox.com"
-        || host.ends_with(".robloxlabs.com");
-    if is_rbx {
+    if is_roblox_host(host) {
         let origin = roblox_base_url.trim_end_matches('/');
         hdrs.push(("Origin".to_owned(), origin.to_owned()));
         if let Some(c) = auth_cookie {
@@ -416,7 +477,10 @@ where
         parsed.path_and_query, host_header
     );
     if !protocols.is_empty() {
-        req.push_str(&format!("Sec-WebSocket-Protocol: {}\r\n", protocols.join(", ")));
+        req.push_str(&format!(
+            "Sec-WebSocket-Protocol: {}\r\n",
+            protocols.join(", ")
+        ));
     }
     for (k, v) in extra_headers {
         req.push_str(&format!("{k}: {v}\r\n"));
@@ -618,7 +682,9 @@ async fn read_ws_frame<R: tokio::io::AsyncRead + Unpin>(
         return Err("WS frame exceeded 64 MiB".into());
     }
     let mut payload = vec![0u8; len as usize];
-    r.read_exact(&mut payload).await.map_err(|e| e.to_string())?;
+    r.read_exact(&mut payload)
+        .await
+        .map_err(|e| e.to_string())?;
     if masked {
         for (i, b) in payload.iter_mut().enumerate() {
             *b ^= mask[i & 3];
@@ -814,8 +880,47 @@ pub struct WgpuTextureMeta {
     pub usage: u64,
 }
 
+#[derive(Default)]
+pub struct Timing {
+    pub count: u64,
+    total: Duration,
+    max: Duration,
+}
+
+impl Timing {
+    pub fn record(&mut self, elapsed: Duration) {
+        self.count += 1;
+        self.total += elapsed;
+        self.max = self.max.max(elapsed);
+    }
+}
+
+impl fmt::Display for Timing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let total_ms = self.total.as_secs_f64() * 1000.0;
+        let max_ms = self.max.as_secs_f64() * 1000.0;
+        let avg_ms = total_ms / self.count.max(1) as f64;
+        write!(
+            f,
+            "{} calls, avg {avg_ms:.2} ms, max {max_ms:.2} ms, total {total_ms:.1} ms",
+            self.count
+        )
+    }
+}
+
+#[derive(Default)]
+pub struct GpuTimings {
+    pub buffer_map: Timing,
+    pub surface_acquire: Timing,
+    pub present: Timing,
+}
+
 #[allow(unused_variables)]
 pub trait WebGpuBackend: Send + Sync + 'static {
+    fn take_timings(&self) -> GpuTimings {
+        GpuTimings::default()
+    }
+
     fn adapter_names(&self) -> (String, String) {
         ("WeldRuntime".into(), "Headless".into())
     }
@@ -829,6 +934,9 @@ pub trait WebGpuBackend: Send + Sync + 'static {
     }
     fn fill_limits(&self, mem: &SharedMem, r: i32) -> wasmtime::Result<()>;
     fn device_destroy(&self) {}
+    fn device_is_lost(&self) -> bool {
+        false
+    }
 
     fn create_buffer(
         &self,
@@ -855,7 +963,12 @@ pub trait WebGpuBackend: Send + Sync + 'static {
     }
     fn unmap_buffer(&self, mem: &SharedMem, id: i32) -> wasmtime::Result<i32>;
 
-    fn create_shader_module(&self, mem: &SharedMem, id: i32, desc_ptr: i32) -> wasmtime::Result<()> {
+    fn create_shader_module(
+        &self,
+        mem: &SharedMem,
+        id: i32,
+        desc_ptr: i32,
+    ) -> wasmtime::Result<()> {
         Ok(())
     }
     fn get_shader_compilation_info(
@@ -923,7 +1036,12 @@ pub trait WebGpuBackend: Send + Sync + 'static {
         Ok(())
     }
     fn create_surface(&self, id: i32) {}
-    fn surface_configure(&self, mem: &SharedMem, surf_id: i32, cfg_ptr: i32) -> wasmtime::Result<()> {
+    fn surface_configure(
+        &self,
+        mem: &SharedMem,
+        surf_id: i32,
+        cfg_ptr: i32,
+    ) -> wasmtime::Result<()> {
         Ok(())
     }
 
@@ -994,7 +1112,12 @@ pub trait WebGpuBackend: Send + Sync + 'static {
         dst_off: u64,
     ) {
     }
-    fn encoder_push_debug_group(&self, mem: &SharedMem, enc_id: i32, lbl_ptr: i32) -> wasmtime::Result<()> {
+    fn encoder_push_debug_group(
+        &self,
+        mem: &SharedMem,
+        enc_id: i32,
+        lbl_ptr: i32,
+    ) -> wasmtime::Result<()> {
         Ok(())
     }
     fn encoder_pop_debug_group(&self, enc_id: i32) {}
@@ -1120,7 +1243,8 @@ pub trait WebGpuBackend: Send + Sync + 'static {
     ) -> wasmtime::Result<()> {
         Ok(())
     }
-    fn present_browser_frame(&self, dev_id: i32, tex_id: i32, cmd_buf_id: i32) {}
+    fn present_browser_frame(&self, dev_id: i32, tex_id: i32, cmd_buf_id: i32, defer: bool) {}
+    fn swap_frame(&self) {}
     fn resize_surface(&self, width: u32, height: u32) {}
     fn remove_object(&self, id: i32);
 }

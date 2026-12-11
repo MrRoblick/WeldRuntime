@@ -1,4 +1,8 @@
 /target
-.roblosecurity
-weld.json
-rbx-storage/auth_cookie.txt
+/.idea/
+cookie.txt
+roblosecurity.txt
+/.roblosecurity
+/weld.json
+/rbx-storage/
+/versions/
