@@ -2,6 +2,7 @@
 name = "weld"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 wasmtime = { version = "51.0.0", features = ["threads"] }
