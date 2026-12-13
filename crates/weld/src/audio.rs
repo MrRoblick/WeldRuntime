@@ -62,6 +62,8 @@ pub trait AudioBackend: Send + Sync + 'static {
     }
     fn worklet_suspend(&self) {}
     fn worklet_close(&self) {}
+    /// Enable the fastpath consumer once the client has finished joining.
+    fn activate_fastpath(&self) {}
     fn worklet_write_slowpath(&self, mem: &SharedMem, src_ptr: i32, channels: i32, frames: i32) {}
     fn worklet_write_slowpath_slice(
         &self,
@@ -116,6 +118,7 @@ pub enum AudioMixMode {
 #[derive(Debug, Clone, Copy)]
 struct FastpathState {
     ready: bool,
+    start_at: Option<Instant>,
     data_offset: i32,
     sync_offset: i32,
     channel_count: usize,
@@ -129,6 +132,7 @@ impl Default for FastpathState {
     fn default() -> Self {
         Self {
             ready: false,
+            start_at: None,
             data_offset: 0,
             sync_offset: 0,
             channel_count: 2,
@@ -173,6 +177,7 @@ pub struct CpalAudioBackend {
     device_channels: usize,
     fmod_max_channels: i32,
     worklet_enabled: bool,
+    fastpath_enabled: bool,
 
     fastpath: Arc<Mutex<FastpathState>>,
     fallback: Arc<Mutex<FallbackMixBuffer>>,
@@ -200,6 +205,7 @@ impl CpalAudioBackend {
         initial_volume: f32,
         muted: bool,
         prefer_worklet: bool,
+        enable_fastpath: bool,
     ) -> Result<Arc<Self>, String> {
         let host = cpal::default_host();
         let device = host
@@ -244,6 +250,7 @@ impl CpalAudioBackend {
                     dev_channels: device_channels,
                     fastpath: fp_cb,
                     fallback: fb_cb,
+                    fastpath_enabled: enable_fastpath,
                     worklet_connected: wc_cb,
                     script_connected: sc_cb,
                     suspended: susp_cb,
@@ -303,6 +310,7 @@ impl CpalAudioBackend {
             device_channels,
             fmod_max_channels,
             worklet_enabled: prefer_worklet,
+            fastpath_enabled: enable_fastpath,
             fastpath,
             fallback,
             worklet_node_created: AtomicBool::new(false),
@@ -520,10 +528,16 @@ impl AudioBackend for CpalAudioBackend {
         fp.half_floats = ch * bs;
         fp.buffer_flag = 0;
         fp.frame_cursor = 0;
-        fp.ready = data_offset != 0 && sync_offset != 0;
-        println!(
-            "[Audio] Fastpath attached: data={data_offset:#x}, sync={sync_offset:#x}, ch={ch}, frames={bs}"
-        );
+        fp.ready = false;
+        if self.fastpath_enabled && data_offset != 0 && sync_offset != 0 {
+            println!(
+                "[Audio] Fastpath payload ready: data={data_offset:#x}, sync={sync_offset:#x}, ch={ch}, frames={bs} (activates after join)"
+            );
+        } else {
+            println!(
+                "[Audio] Worklet slowpath: data={data_offset:#x}, sync={sync_offset:#x}, ch={ch}, frames={bs} (fastpath disabled)"
+            );
+        }
     }
 
     fn worklet_create_node(&self) {
@@ -571,6 +585,16 @@ impl AudioBackend for CpalAudioBackend {
     fn worklet_suspend(&self) {
         self.suspended.store(true, Ordering::SeqCst);
         self.send_stream_cmd(StreamCmd::Pause);
+    }
+
+    fn activate_fastpath(&self) {
+        if !self.fastpath_enabled {
+            return;
+        }
+        let mut fp = self.fastpath.lock().unwrap();
+        if fp.start_at.is_none() {
+            fp.start_at = Some(Instant::now());
+        }
     }
 
     fn worklet_close(&self) {
@@ -733,6 +757,7 @@ struct CallbackCtx {
     dev_channels: usize,
     fastpath: Arc<Mutex<FastpathState>>,
     fallback: Arc<Mutex<FallbackMixBuffer>>,
+    fastpath_enabled: bool,
     worklet_connected: Arc<AtomicBool>,
     script_connected: Arc<AtomicBool>,
     suspended: Arc<AtomicBool>,
@@ -755,15 +780,15 @@ impl CallbackCtx {
             f32::from_bits(self.volume_bits.load(Ordering::Relaxed))
         };
 
-        if self.worklet_connected.load(Ordering::Acquire)
-            && self.try_render_fastpath(out, dev_ch, total_frames, gain)
-        {
+        if self.worklet_connected.load(Ordering::Acquire) {
+            if self.fastpath_enabled && self.try_render_fastpath(out, dev_ch, total_frames, gain) {
+                return;
+            }
+            self.render_from_fallback_fifo(out, dev_ch, total_frames, gain);
             return;
         }
 
-        if self.script_connected.load(Ordering::Acquire)
-            || self.worklet_connected.load(Ordering::Acquire)
-        {
+        if self.script_connected.load(Ordering::Acquire) {
             self.render_from_fallback_fifo(out, dev_ch, total_frames, gain);
         }
     }
@@ -785,7 +810,20 @@ impl CallbackCtx {
         let Ok(mut fp) = self.fastpath.try_lock() else {
             return true;
         };
-        if !fp.ready || fp.buffer_size == 0 || fp.channel_count == 0 {
+        if !fp.ready {
+            match fp.start_at {
+                Some(at) if Instant::now() >= at => {
+                    fp.ready = true;
+                    fp.start_at = None;
+                    let slot = ((fp.buffer_flag ^ 1) + 1) as i32;
+                    let _ = self.mem.atomic_store_i32(fp.sync_offset, slot);
+                    let _ = self.mem.atomic_notify(fp.sync_offset, 1);
+                    println!("[Audio] Fastpath active");
+                }
+                _ => return false,
+            }
+        }
+        if fp.buffer_size == 0 || fp.channel_count == 0 {
             return false;
         }
 
@@ -807,6 +845,12 @@ impl CallbackCtx {
             if fp.frame_cursor == 0 {
                 // Slot encoding из audio-processor-fast.js:
                 // 1 = заполнить половину 0, 2 = заполнить половину 1, 0 = ожидание (futex_wait).
+                // Backpressure: не перезаписываем слот, пока микшер не забрал предыдущий запрос,
+                // иначе можно прочитать половину, которую он ещё пишет.
+                let pending = self.mem.atomic_load_i32(sync_offset).unwrap_or(0);
+                if pending != 0 {
+                    return true;
+                }
                 let next_slot = ((fp.buffer_flag ^ 1) + 1) as i32;
                 let _ = self.mem.atomic_store_i32(sync_offset, next_slot);
                 let _ = self.mem.atomic_notify(sync_offset, 1);
@@ -1061,6 +1105,7 @@ mod tests {
 
         let fastpath = Arc::new(Mutex::new(FastpathState {
             ready: true,
+            start_at: None,
             data_offset,
             sync_offset,
             channel_count: channels,
@@ -1075,6 +1120,7 @@ mod tests {
             dev_channels: 2,
             fastpath: fastpath.clone(),
             fallback: Arc::new(Mutex::new(FallbackMixBuffer::default())),
+            fastpath_enabled: true,
             worklet_connected: Arc::new(AtomicBool::new(true)),
             script_connected: Arc::new(AtomicBool::new(false)),
             suspended: Arc::new(AtomicBool::new(false)),

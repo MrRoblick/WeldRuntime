@@ -34,6 +34,8 @@ pub struct FileConfig {
     #[serde(alias = "audio")]
     pub enable_audio: Option<bool>,
     pub audio_worklet: Option<bool>,
+    #[serde(alias = "audioFastpath", alias = "audio_fastpath")]
+    pub audio_fastpath: Option<bool>,
     #[serde(alias = "volume")]
     pub audio_volume: Option<f32>,
     #[serde(alias = "mute")]
@@ -101,6 +103,7 @@ impl FileConfig {
         cfg.verbose = self.verbose.unwrap_or(cfg.verbose);
         cfg.enable_audio = self.enable_audio.unwrap_or(cfg.enable_audio);
         cfg.audio_worklet = self.audio_worklet.unwrap_or(cfg.audio_worklet);
+        cfg.audio_fastpath = self.audio_fastpath.unwrap_or(cfg.audio_fastpath);
         cfg.audio_volume = self.audio_volume.unwrap_or(cfg.audio_volume);
         cfg.audio_muted = self.audio_muted.unwrap_or(cfg.audio_muted);
         Ok(())

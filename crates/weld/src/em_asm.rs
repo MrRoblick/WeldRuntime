@@ -239,6 +239,7 @@ pub fn dispatch_em_asm(
         // __onExperienceJoined
         9099832 => {
             println!("[Roblox] Experience joined ({})", arg_i32(0));
+            rt.audio_backend.activate_fastpath();
             Ok(0.0)
         }
         // leave

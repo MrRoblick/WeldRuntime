@@ -31,6 +31,7 @@ Run options:
       --no-audio         Disable audio output
       --mute             Start muted
       --volume NUMBER    Master volume, 0 to 2
+      --audio-fastpath  Use the FMOD SharedArrayBuffer fastpath (experimental)
   -h, --help             Show this help
   -V, --version          Show the Weld CLI version";
 
@@ -128,6 +129,7 @@ fn run(args: &[OsString]) -> Result<()> {
                         .context("invalid volume")?,
                 );
             }
+            Some("--audio-fastpath") => overrides.audio_fastpath = Some(true),
             Some("-p" | "--place-id") => {
                 let place = string_value(args.next(), "--place-id")?;
                 overrides.place_id = Some(serde_json::Value::String(place.into()));

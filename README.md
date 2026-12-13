@@ -51,6 +51,7 @@ Weld reads `./weld.json` if present. Use `--config FILE` to select another JSON 
 - Use `--webgpu-timestamp-interval 16` or set `"webgpu_timestamp_interval": 16` to sample GPU timestamps every 16 frames. The default is 4 frames and the supported range is 1 to 120.
 - Use `--wasm-inline` or set `"wasm_inline": true` to experiment with Cranelift function inlining. Inlining uses a separate cache entry. Its first launch can take several minutes and use substantially more RAM during compilation.
 - Use `--verbose` for runtime timings, WebGPU surface capabilities, and WASM crash backtraces. The `[Perf]` lines report presentation rate and timings for WASM iterations, queued tasks, buffer mapping, and surface acquisition. On Windows, `CPU ms/s` reports CPU time for the main WASM thread and the whole process. A value of 1000 corresponds to one fully occupied logical CPU.
+- Audio uses the FMOD AudioWorklet slowpath by default. `--audio-fastpath` (or `"audio_fastpath": true`) enables the low-latency SharedArrayBuffer fastpath. It activates only after the experience has joined, because the guest mixer panics if the fastpath is driven during startup.
 
 ## Rust library
 

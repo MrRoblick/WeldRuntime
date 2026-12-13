@@ -351,6 +351,7 @@ pub struct RuntimeConfig {
     pub verbose: bool,
     pub enable_audio: bool,
     pub audio_worklet: bool,
+    pub audio_fastpath: bool,
     pub audio_volume: f32,
     pub audio_muted: bool,
     pub width: i32,
@@ -418,6 +419,7 @@ impl Default for RuntimeConfig {
             verbose: false,
             enable_audio: true,
             audio_worklet: true,
+            audio_fastpath: false,
             audio_volume: 1.0,
             audio_muted: false,
             width: 1280,
@@ -560,6 +562,7 @@ impl RuntimeState {
                 config.audio_volume,
                 config.audio_muted,
                 config.audio_worklet,
+                config.audio_fastpath,
             ) {
                 Ok(a) => Some(a),
                 Err(err) => {
