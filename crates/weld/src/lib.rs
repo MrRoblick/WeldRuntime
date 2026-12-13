@@ -97,6 +97,13 @@ impl Weld {
         self
     }
 
+    /// Join a specific server instance of a place.
+    pub fn join_instance(mut self, place_id: u64, job_id: impl Into<String>) -> Self {
+        self.config.place_id = Some(place_id);
+        self.config.job_id = Some(job_id.into());
+        self
+    }
+
     /// Obtain a thread-safe controller before transferring control to the event loop.
     pub fn handle(&self) -> WeldHandle {
         self.handle.clone()
@@ -118,6 +125,13 @@ impl Weld {
                 .place_id
                 .is_none_or(|id| id > 0 && i64::try_from(id).is_ok()),
             "place ID must be a positive 64-bit signed integer"
+        );
+        ensure!(
+            self.config
+                .job_id
+                .as_deref()
+                .is_none_or(|job| !job.trim().is_empty()),
+            "job ID must not be empty"
         );
         ensure!(
             self.config.audio_volume.is_finite(),

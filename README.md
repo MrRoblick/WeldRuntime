@@ -20,10 +20,11 @@ You need a recent stable Rust toolchain with Cargo and an internet connection to
 
 3. Create `roblosecurity.txt` in the repository root and put the raw value of your `.ROBLOSECURITY` cookie on one line. Keep this file private. Use `--cookie-file` to read it from a different path.
 
-4. Run the client. Replace the example place ID with the numeric ID or Roblox game URL you want to join.
+4. Run the client. Replace the example place ID with the numeric ID or Roblox game URL you want to join. Add `--job-id` (or put `gameInstanceId=` in the URL) to join a specific server instance.
 
    ```powershell
    .\target\release\weld.exe run ./versions/current --place-id 88510061433282
+   .\target\release\weld.exe run ./versions/current --place-id 88510061433282 --job-id 3f2a1b4c-5d6e-7f80-9a1b-2c3d4e5f6a7b
    ```
 
 For the full CLI options, run `cargo run --locked -p weld-cli -- --help`.

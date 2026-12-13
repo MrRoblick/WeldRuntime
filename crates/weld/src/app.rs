@@ -1215,6 +1215,27 @@ fn init_embind_player(
         }
     }
 
+    if (rt.config.place_id.is_some() || rt.config.job_id.is_some())
+        && has_function(rt, "set_launch_params")
+    {
+        let mut launch = serde_json::Map::new();
+        if let Some(pid) = rt.config.place_id {
+            launch.insert("placeId".into(), pid.to_string().into());
+        }
+        if let Some(job) = &rt.config.job_id {
+            launch.insert("gameInstanceId".into(), job.clone().into());
+        }
+        let _ = call_function(
+            &mut *store,
+            instance,
+            rt,
+            "set_launch_params",
+            &[EmbindArg::String(
+                serde_json::Value::Object(launch).to_string(),
+            )],
+        );
+    }
+
     call_str(store, "set_browser_tracker_id", "");
 
     Ok(())

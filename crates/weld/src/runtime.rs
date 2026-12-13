@@ -360,6 +360,7 @@ pub struct RuntimeConfig {
     pub engine_base_url: String,
     pub channel: String,
     pub place_id: Option<u64>,
+    pub job_id: Option<String>,
     pub auth_cookie: Option<String>,
 }
 
@@ -426,6 +427,7 @@ impl Default for RuntimeConfig {
             engine_base_url: String::new(),
             channel: String::new(),
             place_id: None,
+            job_id: None,
             auth_cookie: None,
         }
     }

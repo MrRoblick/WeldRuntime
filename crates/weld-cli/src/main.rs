@@ -10,10 +10,11 @@ use weld::{Config, Weld};
 
 const HELP: &str = "Usage:
   weld download [latest|version-HASH] [--channel CHANNEL] [--out DIR]
-  weld run DIR [--place-id ID|URL] [--cookie-file FILE] [OPTIONS]
+  weld run DIR [--place-id ID|URL] [--job-id ID] [--cookie-file FILE] [OPTIONS]
 
 Run options:
   -p, --place-id ID|URL   Roblox place to join (ROBLOX_PLACE_ID)
+  -j, --job-id ID        Server instance (job) ID to join (ROBLOX_JOB_ID)
   -c, --cookie VALUE     .ROBLOSECURITY cookie (ROBLOX_COOKIE)
       --cookie-file FILE Read the raw session token (default ./roblosecurity.txt)
       --config FILE      JSON configuration (default looks for ./weld.json)
@@ -30,7 +31,6 @@ Run options:
       --no-audio         Disable audio output
       --mute             Start muted
       --volume NUMBER    Master volume, 0 to 2
-      --audio-script-proc Use ScriptProcessor for audio
   -h, --help             Show this help
   -V, --version          Show the Weld CLI version";
 
@@ -121,7 +121,6 @@ fn run(args: &[OsString]) -> Result<()> {
             Some("-v" | "--verbose") => overrides.verbose = Some(true),
             Some("--no-audio") => overrides.enable_audio = Some(false),
             Some("--mute") => overrides.audio_muted = Some(true),
-            Some("--audio-script-proc") => overrides.audio_worklet = Some(false),
             Some("--volume") => {
                 overrides.audio_volume = Some(
                     string_value(args.next(), "--volume")?
@@ -132,6 +131,9 @@ fn run(args: &[OsString]) -> Result<()> {
             Some("-p" | "--place-id") => {
                 let place = string_value(args.next(), "--place-id")?;
                 overrides.place_id = Some(serde_json::Value::String(place.into()));
+            }
+            Some("-j" | "--job-id") => {
+                overrides.job_id = Some(string_value(args.next(), "--job-id")?.into());
             }
             Some("--base-url") => {
                 overrides.base_url = Some(string_value(args.next(), "--base-url")?.into())
